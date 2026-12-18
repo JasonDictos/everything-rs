@@ -1,6 +1,7 @@
-# ffind: fast find for Linux (ext4, ZFS and btrfs)
+# everything-rs: Everything-style file search for Linux (ext4, ZFS and btrfs)
 
-**`ffind` is a file-name search CLI for Linux, written in Rust.** It's an alternative to `find`,
+**everything-rs is a file-name search tool for Linux, written in Rust. Its command is
+`ffind`.** It's an alternative to `find`,
 `locate` and `plocate` that works like [voidtools Everything](https://www.voidtools.com/)
 on Windows. Instead of the NTFS MFT and USN journal, it reads **ext4, ZFS and btrfs metadata
 directly** and keeps an on-disk index current by following each filesystem's own change
@@ -57,9 +58,7 @@ milliseconds. On a second machine, a btrfs `/home` with 4.4M files indexed in 0.
 - **On-disk database**: an mmap'd base index plus an append-only, CRC-checked change log,
   compacted automatically.
 - **Optional daemon** (`ffind --watch`, or `./install.sh --service`): keeps the indexes
-  loaded in memory and current, and answers searches from any user over a Unix socket,
-  each user seeing only what they could list themselves (or, opted in, every name for
-  one group, like Everything's service on Windows).
+  loaded in memory and current, and answers searches without sudo over a Unix socket.
 - **Tray app** (`ffind-tray`, Qt 6/QML via cxx-qt): a search-as-you-type box in the
   system tray, with open, show-in-folder and copy-path actions.
 - **Globs and path globs**: `*.rs`, `IMG_????.jpg`, `src/**/*.h`, `/etc/*/*.conf`, plus
@@ -69,16 +68,17 @@ milliseconds. On a second machine, a btrfs `/home` with 4.4M files indexed in 0.
 - **Streaming, parallel output** from every filesystem at once.
 - **Everything else is still searched** (XFS, FAT, /tmp): a work-stealing
   parallel `getdents` walker.
-- **Multi-user safe by default**: the database is root-only (mode 0600), and through
-  the daemon each user sees only what they could list themselves. `FFIND_GROUP` can
-  let one group see every name, Everything-style.
+- **One simple permission: the `ffind` group.** It works like the `docker` group: members
+  can search every file name on the machine, everyone else can't use the daemon at all.
+  That is deliberate, and what people coming from Everything expect. It reveals names,
+  not contents, and the database itself stays root-only.
 - **Small**: pure Rust with 3 dependencies (`libc`, `memchr`, `memmap2`). The `ext4` and
   `zfs` parser crates have none beyond `libc`.
 
 ## Install
 
 ```sh
-git clone https://github.com/JasonDictos/ffind-rs && cd ffind-rs
+git clone https://github.com/JasonDictos/everything-rs && cd everything-rs
 ./install.sh               # or: ./install.sh --user   (~/.local/bin, no root)
 sudo ffind --stats -c x    # build the indexes once
 ./install.sh --service     # optional: root daemon, so `ffind` works without sudo
@@ -108,7 +108,7 @@ it, `ffind` still works, using the parallel walk.
 | [`crates/btrfs`](crates/btrfs) | btrfs tree-search reader with a transaction-id cursor |
 | [`crates/ext4scan`](crates/ext4scan), [`crates/zfsscan`](crates/zfsscan) | debugging tools: dump a namespace from raw metadata |
 
-[![CI](https://github.com/JasonDictos/ffind-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/JasonDictos/ffind-rs/actions/workflows/ci.yml)
+[![CI](https://github.com/JasonDictos/everything-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/JasonDictos/everything-rs/actions/workflows/ci.yml)
 
 Tests, all compared against `find`, and all run by CI on every push:
 
@@ -125,7 +125,7 @@ Tests, all compared against `find`, and all run by CI on every push:
 - `tests/bench.sh`: search benchmark against find, fd and plocate, using hyperfine.
 - `tests/oracle.sh`: the raw ext4 parser on 12 mkfs feature variants (no root needed).
 - `tests/e2e.sh`: 38 query, index, journal and sweep scenarios on ext4 images (no root needed).
-- `tests/daemon.sh`: 25 checks of the query socket as an ordinary user (needs root to
+- `tests/daemon.sh`: 23 checks of the query socket as members and non-members (needs root to
   start the daemon): filtering, the trusted group, Ctrl-C, concurrent clients.
 - `tests/btrfs.sh`: 28 checks on throwaway loop images (needs root and a kernel with
   btrfs): RAID1, nested subvolumes, snapshots, a subvolume mounted on its own, renames,
@@ -139,6 +139,9 @@ Tests, all compared against `find`, and all run by CI on every push:
 [mlocate](https://pagure.io/mlocate), [fd](https://github.com/sharkdp/fd),
 [ripgrep](https://github.com/BurntSushi/ripgrep) (contents, not names),
 [FSearch](https://github.com/cboxdoerfer/fsearch), [ANGRYsearch](https://github.com/DoTheEvo/ANGRYsearch).
+
+everything-rs is an independent project, not affiliated with voidtools. The Sleuth Kit
+also has a command called `ffind`, which finds the name that belongs to an inode.
 
 ## License
 

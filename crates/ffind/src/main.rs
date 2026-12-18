@@ -979,7 +979,8 @@ fn run(src: &Src, cx: &Ctx) {
                 hidden: hidden_dirs(m, cx.mounts, &resolve_in),
                 check_access: cx.cfg.image.is_none()
                     && unsafe { libc::getuid() } != 0
-                    && !TRUSTED.load(std::sync::atomic::Ordering::Relaxed),
+                    // Whoever could reach the daemon may see every name.
+                    && !PRELOADED.load(std::sync::atomic::Ordering::Relaxed),
             };
             let resolve = |p: &Path| -> Option<u32> { resolve_in(p.strip_prefix(&m.point).ok()?) };
             let tq = Instant::now();
@@ -1060,7 +1061,7 @@ fn status(cfg: &Cfg, mounts: &[Mount]) -> u8 {
     if cfg.image.is_none() {
         let sock = daemon::socket_path();
         let up = daemon::probe(&sock);
-        outln!("daemon: {}", if up { format!("serving queries on {}", sock.display()) } else { "not running (start it with: ffind --watch 2, or ./install.sh --service)".into() });
+        outln!("daemon: {}", if up { format!("serving queries on {}", sock.display()) } else { "not running, or you are not in its group (start it: ./install.sh --service)".into() });
         if unsafe { libc::geteuid() } != 0 {
             outln!("note: not root, and no daemon answered: the indexes below can't be read from here");
         }
@@ -1353,10 +1354,13 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
             eprintln!("ffind: no nudge helper ({e}): queries fork their own");
         }
         match daemon::listen(&path) {
-            Ok(fd) => {
+            Ok((fd, has_group)) => {
                 lfd = Some(fd);
-                if !cfg.quiet {
-                    eprintln!("ffind: serving queries on {}", path.display());
+                let group = daemon::group_name();
+                if !has_group {
+                    eprintln!("ffind: there is no '{group}' group, so only root can search through the daemon (create it: groupadd --system {group})");
+                } else if !cfg.quiet {
+                    eprintln!("ffind: serving members of the '{group}' group on {}", path.display());
                 }
             }
             Err(e) => eprintln!("ffind: cannot listen on {}: {e}", path.display()),
@@ -1542,8 +1546,13 @@ fn main() -> ExitCode {
     // Without root we can't read the indexes ourselves: ask the daemon, if one is running.
     let local_only = cfg.image.is_some() || cfg.watch.is_some() || cfg.rebuild || cfg.no_index || cfg.follow;
     if !local_only && unsafe { libc::geteuid() } != 0 && std::env::var_os("FFIND_NO_DAEMON").is_none() {
-        if let Some(code) = daemon::client(&daemon::socket_path(), &args) {
+        let mut denied = false;
+        if let Some(code) = daemon::client(&daemon::socket_path(), &args, &mut denied) {
             return ExitCode::from(code);
+        }
+        if denied && !cfg.quiet {
+            let g = daemon::group_name();
+            eprintln!("ffind: you are not in the '{g}' group, so this walks the disks and shows only what you can read.\n  To search the index: sudo usermod -aG {g} $USER   (then log in again)");
         }
     }
     ExitCode::from(search(cfg, t0, None))
@@ -1648,12 +1657,6 @@ fn serve_one(req: daemon::Request, state: HashMap<(u32, u32, String), (Mount, Lo
         dbs.cells.lock().unwrap().insert(key, cell);
     }
     PRELOADED.store(true, std::sync::atomic::Ordering::Relaxed);
-    // By default a caller sees only what they could have listed themselves. The
-    // daemon's FFIND_GROUP widens that: members of the named group see every name in
-    // the index (like Everything's service on Windows), and "*" means every user.
-    let group = std::env::var("FFIND_GROUP").unwrap_or_default();
-    let trusted = req.uid == 0 || group == "*" || (!group.is_empty() && req.is_member(&group));
-    TRUSTED.store(trusted, std::sync::atomic::Ordering::Relaxed);
     // Become the caller. Everything below runs with their permissions only.
     if let Err(e) = req.drop_privileges() {
         eprintln!("ffind: daemon: {e}");
@@ -1681,11 +1684,6 @@ fn serve_one(req: daemon::Request, state: HashMap<(u32, u32, String), (Mount, Lo
 /// Set in a daemon worker once the indexes are loaded: they stay usable after the
 /// worker has given up root.
 static PRELOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Set in a daemon worker when FFIND_GROUP trusts the caller: index results are not
-/// filtered by the caller's permissions. (The worker still runs as the caller, so
-/// `stat` details and directory walks stay limited to what they can reach.)
-static TRUSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn search(mut cfg: Cfg, t0: Instant, pre: Option<(Vec<Mount>, Dbs)>) -> u8 {
     let (pre_mounts, pre_dbs) = match pre {
@@ -1795,8 +1793,7 @@ fn search(mut cfg: Cfg, t0: Instant, pre: Option<(Vec<Mount>, Dbs)>) -> u8 {
         }
     }
     if cfg.stats && served {
-        let unfiltered = TRUSTED.load(std::sync::atomic::Ordering::Relaxed);
-        eprintln!("[daemon] answered for uid {}: {}", unsafe { libc::getuid() }, if unfiltered { "unfiltered" } else { "filtered to what this user can list" });
+        eprintln!("[daemon] answered for uid {}", unsafe { libc::getuid() });
     }
     if cfg.stats {
         eprintln!("[total] {matched} matches, {written} lines written, {:.1} ms to last result", ms(t0.elapsed()));

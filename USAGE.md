@@ -15,7 +15,7 @@ ffind [OPTIONS] <PATH> <NAME>     search in PATH (-r: and below)
 ## Install
 
 ```sh
-git clone https://github.com/JasonDictos/ffind-rs && cd ffind-rs
+git clone https://github.com/JasonDictos/everything-rs && cd everything-rs
 ./install.sh                 # builds with cargo, installs to /usr/local/bin (sudo if needed)
 ./install.sh --user          # or into ~/.local/bin without root
 ./install.sh --setcap        # also grant cap_dac_read_search (single-user machines)
@@ -242,26 +242,28 @@ time, it shows as a deletion and a creation.
 - **Keeps the indexes current.** It runs the catch-up in a loop for every indexed
   filesystem, polling the ext4 journal, the ZFS uberblocks and the btrfs transaction id. It
   never forces a commit, and an idle poll costs a few small reads.
-- **Answers searches from any user** on the Unix socket `/run/ffind.sock`. When you run
-  `ffind` without root it sends its arguments there, and the results are written
-  straight to your terminal or pipe. If no daemon is running, `ffind` walks instead.
+- **Answers searches** on the Unix socket `/run/ffind.sock`. When you run `ffind` without
+  root it sends its arguments there, and the results are written straight to your
+  terminal or pipe.
 
-Who sees what through the daemon:
+**Access works like the `docker` group.** The socket belongs to `root:ffind` and only
+members of the `ffind` group can open it. Join the group and you can search every file
+name on the machine, as with Everything on Windows. If you aren't in it, the kernel
+refuses the connection, and `ffind` walks the disks as you instead.
 
-| Caller | Results |
-|---|---|
-| Default | Each user sees only what they could have listed themselves: every directory from the search root down must be readable to them. Root sees everything |
-| `FFIND_GROUP=name` set for the daemon | Members of that group see every name in the index, like Everything's service on Windows; everyone else as above |
-| `FFIND_GROUP=*` | Every local user sees every name. Only sensible on a single-user machine |
+```sh
+sudo usermod -aG ffind alice     # let alice search (takes effect at her next login)
+```
 
-The daemon keeps every index loaded in memory. Each query runs in a worker process
-forked from it, so the worker starts with the indexes already there: nothing to reopen
-and no log to replay. It tops them up with whatever changed since the daemon's last
-poll (after the commit nudge; `--no-sync` skips that and is faster), then switches to
-the calling user for good, before it looks at the arguments. So `stat` details
-(`-l`, `--size`, `--mtime`) and walks of non-indexed filesystems are always limited to
-what that user can reach, whatever `FFIND_GROUP` says. Set it in the unit file (see
-`contrib/ffind.service`) and restart the service.
+Members see every *name*, including those in other people's directories. They don't gain
+access to the files: each query runs in a worker that switches to the calling user for
+good before it looks at the arguments, so contents, `stat` details (`-l`, `--size`,
+`--mtime`) and walks of non-indexed filesystems are limited to what that user can reach.
+File names can be sensitive, so on a shared machine choose members accordingly.
+
+The daemon keeps every index loaded in memory, and the worker is forked from it: nothing
+to reopen and no log to replay. It tops the indexes up with whatever changed since the
+daemon's last poll, after the commit nudge (`--no-sync` skips that and is faster).
 
 ```sh
 ./install.sh --service           # installs contrib/ffind.service (polls every 2 s)

@@ -1,13 +1,15 @@
 //! The daemon's query socket.
 //!
 //! The index holds every file name on the machine, so only root may read it. To let
-//! ordinary users search it, the root daemon listens on a Unix socket. A client sends
-//! its arguments, working directory, and its own stdout and stderr (as file descriptors).
-//! For each connection the daemon forks a worker, which inherits the loaded indexes
-//! and then becomes the calling user for good: uid, gid and groups, with no way back. Only
-//! after that does it look at the arguments and search, so permission checks, `stat`
-//! calls and directory walks all happen as that user, and results go straight to the
-//! user's terminal or pipe.
+//! others search it, the root daemon listens on a Unix socket that members of the
+//! `ffind` group can open. It works like the `docker` group: join it and you see every
+//! name; otherwise the kernel refuses the connection.
+//!
+//! A client sends its arguments, working directory, and its own stdout and stderr (as
+//! file descriptors). For each connection the daemon forks a worker, which inherits the
+//! loaded indexes and then becomes the calling user for good: uid, gid and groups, with
+//! no way back. Only after that does it look at the arguments and search. So names come
+//! from the index, but `stat` details and directory walks are the user's own.
 
 use std::ffi::OsStr;
 use std::io;
@@ -16,6 +18,13 @@ use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SOCKET: &str = "/run/ffind.sock";
+/// Who may search, like the `docker` group: members can open the socket and see every
+/// file name on the machine, and nobody else can open it. `FFIND_GROUP` names another.
+pub const DEFAULT_GROUP: &str = "ffind";
+
+pub fn group_name() -> String {
+    std::env::var("FFIND_GROUP").ok().filter(|g| !g.is_empty()).unwrap_or_else(|| DEFAULT_GROUP.into())
+}
 const MAGIC: &[u8] = b"FFIND1\0";
 const MAX_MSG: usize = 128 << 10;
 pub const MAX_WORKERS: usize = 64;
@@ -66,22 +75,40 @@ fn new_socket() -> io::Result<RawFd> {
     Ok(fd)
 }
 
-/// Creates the listening socket, open to every local user.
-pub fn listen(path: &Path) -> io::Result<RawFd> {
+/// Creates the listening socket. The kernel does the access control: the socket is
+/// `root:ffind` with mode 0660, so only root and members of the group can connect. If the
+/// group doesn't exist, only root can (and `false` is returned with the socket).
+pub fn listen(path: &Path) -> io::Result<(RawFd, bool)> {
     let (addr, len) = sockaddr(path)?;
     let _ = std::fs::remove_file(path);
     let fd = new_socket()?;
     // SAFETY: valid fd and address.
     unsafe {
-        if libc::bind(fd, &addr as *const _ as *const libc::sockaddr, len) != 0 || libc::listen(fd, 64) != 0 {
+        // Closed to everyone else from the moment it exists.
+        let old = libc::umask(0o177);
+        let bound = libc::bind(fd, &addr as *const _ as *const libc::sockaddr, len);
+        let err = io::Error::last_os_error();
+        libc::umask(old);
+        if bound != 0 {
+            libc::close(fd);
+            return Err(err);
+        }
+        let gid = std::ffi::CString::new(group_name()).ok().and_then(|n| {
+            let g = libc::getgrnam(n.as_ptr());
+            (!g.is_null()).then(|| (*g).gr_gid)
+        });
+        if let Some(gid) = gid {
+            use std::os::unix::fs::PermissionsExt;
+            std::os::unix::fs::chown(path, Some(0), Some(gid))?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+        }
+        if libc::listen(fd, 64) != 0 {
             let e = io::Error::last_os_error();
             libc::close(fd);
             return Err(e);
         }
+        Ok((fd, gid.is_some()))
     }
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
-    Ok(fd)
 }
 
 /// Waits up to `timeout` for a client. Returns its connection.
@@ -197,32 +224,6 @@ impl Request {
         Ok(())
     }
 
-    /// Whether the caller belongs to `group`: by the credentials of the connecting
-    /// process, or by the group database (so a newly added member needn't log in again).
-    pub fn is_member(&self, group: &str) -> bool {
-        let Ok(name) = std::ffi::CString::new(group) else { return false };
-        // SAFETY: NSS lookups in a single-threaded worker; pointers are checked and
-        // only read before the next lookup.
-        unsafe {
-            let gr = libc::getgrnam(name.as_ptr());
-            if gr.is_null() {
-                return false;
-            }
-            let gid = (*gr).gr_gid;
-            if self.gid == gid || self.groups.as_ref().is_some_and(|g| g.contains(&gid)) {
-                return true;
-            }
-            let mut members: Vec<Vec<u8>> = Vec::new();
-            let mut m = (*gr).gr_mem;
-            while !m.is_null() && !(*m).is_null() {
-                members.push(std::ffi::CStr::from_ptr(*m).to_bytes().to_vec());
-                m = m.add(1);
-            }
-            let pw = libc::getpwuid(self.uid);
-            !pw.is_null() && members.iter().any(|n| n.as_slice() == std::ffi::CStr::from_ptr((*pw).pw_name).to_bytes())
-        }
-    }
-
     /// Exits this worker as soon as the client goes away (Ctrl-C, closed terminal).
     pub fn exit_when_client_leaves(&self) {
         let c = self.conn;
@@ -238,8 +239,9 @@ impl Request {
 }
 
 /// Sends a query to the daemon and waits for it to finish. `None` means the daemon
-/// could not be used and nothing was printed: search locally instead.
-pub fn client(path: &Path, args: &[String]) -> Option<u8> {
+/// could not be used and nothing was printed: search locally instead. `denied` is set if
+/// that is because the user isn't in the group.
+pub fn client(path: &Path, args: &[String], denied: &mut bool) -> Option<u8> {
     let (addr, len) = sockaddr(path).ok()?;
     let cwd = std::env::current_dir().ok()?;
     let mut payload = MAGIC.to_vec();
@@ -259,6 +261,7 @@ pub fn client(path: &Path, args: &[String]) -> Option<u8> {
     // SAFETY: syscalls on our own socket, with a correctly sized control buffer.
     unsafe {
         if libc::connect(fd, &addr as *const _ as *const libc::sockaddr, len) != 0 {
+            *denied = io::Error::last_os_error().raw_os_error() == Some(libc::EACCES);
             libc::close(fd);
             return None;
         }

@@ -6,9 +6,9 @@
 #   ./install.sh --prefix DIR  install to DIR/bin
 #   ./install.sh --setcap      also grant cap_dac_read_search, so a normal user gets the
 #                              raw ext4 index (single-user machines only, see USAGE.md)
-#   ./install.sh --service     also install and start the daemon (systemd ffind.service):
-#                              keeps the indexes current and answers searches from any
-#                              user without sudo (every user then sees every file name)
+#   ./install.sh --service     also install and start the daemon (systemd ffind.service)
+#                              and add you to the "ffind" group, whose members search
+#                              the index without sudo and see every file name
 #   ./install.sh --tray        also build and install the tray search app (needs the Qt 6
 #                              development packages) and start it at login
 #   ./install.sh --prebuilt F  install the ffind binary F instead of building one (for
@@ -52,6 +52,7 @@ if [[ $uninstall -eq 1 ]]; then
         sudo systemctl disable --now ffind.service 2>/dev/null || true
         sudo rm -f "$unit"
         sudo systemctl daemon-reload
+        if getent group ffind >/dev/null; then sudo groupdel ffind || true; fi
     fi
     as_needed rm -f "$dest" "$bindir/ffind-tray" "$prefix/share/applications/ffind-tray.desktop"
     rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/ffind-tray.desktop"
@@ -107,6 +108,14 @@ if [[ $service -eq 1 ]]; then
     fi
     sed "s|/usr/local/bin/ffind|$dest|" contrib/ffind.service | sudo tee "$unit" >/dev/null
     sudo mkdir -p /var/cache/ffind
+    # Like the docker group: members search the index and see every file name on the
+    # machine; nobody else can open the socket.
+    getent group ffind >/dev/null || sudo groupadd --system ffind
+    me="${SUDO_USER:-$USER}"
+    if [[ "$me" != root ]] && ! id -nG "$me" | tr ' ' '\n' | grep -qx ffind; then
+        sudo usermod -aG ffind "$me"
+        echo "added $me to the ffind group: log in again (or run: newgrp ffind) for it to take effect"
+    fi
     sudo systemctl daemon-reload
     sudo systemctl enable --now ffind.service
     echo "started ffind.service (journalctl -u ffind to see it)"

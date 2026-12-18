@@ -10,8 +10,8 @@ version = "0.1.0"
 license = "MIT"
 rust-version = "1.89"
 authors = ["Jason Dictos"]
-repository = "https://github.com/JasonDictos/ffind-rs"
-homepage = "https://github.com/JasonDictos/ffind-rs"
+repository = "https://github.com/JasonDictos/everything-rs"
+homepage = "https://github.com/JasonDictos/everything-rs"
 readme = "README.md"
 
 [profile.release]
