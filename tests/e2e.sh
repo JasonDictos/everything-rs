@@ -46,7 +46,8 @@ listing > "$WORK/l1"; expect "$SRC" > "$WORK/e1"
 same "cold build: full recursive listing" "$WORK/l1" "$WORK/e1"
 
 # 2. Query semantics.
-q() { ffind "$@" | sed "s|^$MP/||" | sort; }
+# (A search with no matches exits 1: that is a result here, not a failure.)
+q() { { ffind "$@" || true; } | sed "s|^$MP/||" | sort; }
 f() { (cd "$SRC" && find . -mindepth 1 "$@" -printf '%P\n') | sort; }
 q -x stdio.h > "$WORK/a"; f -name stdio.h > "$WORK/b"; same "exact name (-x stdio.h)" "$WORK/a" "$WORK/b"
 q '*.hpp' > "$WORK/a"; f -name '*.hpp' > "$WORK/b"; same "name glob (*.hpp)" "$WORK/a" "$WORK/b"
@@ -59,7 +60,9 @@ q -t file '*stdio*' > "$WORK/a"; f -type f -name '*stdio*' > "$WORK/b"; same "ty
 q -t dir '*c*' > "$WORK/a"; f -type d -name '*c*' > "$WORK/b"; same "type by word (-t dir)" "$WORK/a" "$WORK/b"
 q 'c++/*/cstdio' > "$WORK/a"; f -path './*c++/*/cstdio' -not -path './*c++/*/*/cstdio' > "$WORK/b"
 same "path glob (c++/*/cstdio)" "$WORK/a" "$WORK/b"
-q 'boost/**/stdio.hpp' > "$WORK/a"; f -path '*boost/*' -name stdio.hpp > "$WORK/b"; same "path glob with ** (boost/**/stdio.hpp)" "$WORK/a" "$WORK/b"
+# Headers every system has, so the test doesn't depend on what else is installed.
+q 'c++/**/cstdio' > "$WORK/a"; f -path '*c++/*' -name cstdio > "$WORK/b"; same "path glob with ** (c++/**/cstdio)" "$WORK/a" "$WORK/b"
+q 'real_include/**/types.h' > "$WORK/a"; f -path 'real_include/*' -name types.h > "$WORK/b"; same "path glob with ** from a directory (real_include/**/types.h)" "$WORK/a" "$WORK/b"
 ffind "$MP/real_include" | sed "s|^$MP/real_include/||" | sort > "$WORK/a"; (cd "$SRC/real_include" && ls -A) | sort > "$WORK/b"
 same "non-recursive path listing" "$WORK/a" "$WORK/b"
 q "$MP/deep" -r -t d -x d60 > "$WORK/a"; f -type d -name d60 > "$WORK/b"; same "path + -r + -t d + -x" "$WORK/a" "$WORK/b"
