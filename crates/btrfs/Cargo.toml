@@ -1,0 +1,15 @@
+[package]
+name = "btrfs"
+description = "Read a mounted btrfs subvolume's directory tree through the tree-search ioctl, with a transaction-id cursor for changes"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["btrfs", "filesystem", "ioctl", "linux", "search"]
+categories = ["filesystem", "os::linux-apis"]
+publish = false
+
+[dependencies]
+libc = "0.2"

@@ -6,15 +6,19 @@
 > - ZFS: raw pool reader (stripes, mirrors, RAID-Z, degraded) with a transaction-group
 >   cursor based on block birth txgs. This replaces the ZFS section below, which
 >   planned to use fanotify and `zfs diff`.
+> - btrfs: per-subvolume index read through the tree-search ioctl, with a transaction-id
+>   cursor (the btrfs section below planned this). Nested subvolumes are walked.
+> - A root daemon with a query socket (`ffind --watch`) and a Qt tray app (`ffind-tray`).
 > - An mmap'd on-disk database with an append-only change log, a commit nudge
 >   (`syncfs` on ext4, `zpool sync` on ZFS), and an optional `--watch` daemon that polls
 >   the journals. fanotify is not used anywhere.
 > - Streaming parallel output and a work-stealing walk fallback for other filesystems.
-> - Tests: `tests/oracle.sh`, `tests/e2e.sh` (no root) and `tests/zfs.sh` (root).
+> - Tests: `tests/oracle.sh`, `tests/e2e.sh` (no root); `tests/zfs.sh`, `tests/btrfs.sh`
+>   and `tests/daemon.sh` (root).
 >
 > Still open: reading the ZFS intent log for sub-txg freshness without `zpool sync`,
-> zstd/gzip/encrypted ZFS metadata, btrfs and XFS backends, a query socket so the
-> daemon can serve unprivileged users, and the GUI on top of the CLI.
+> zstd/gzip/encrypted ZFS metadata, an XFS backend, indexing nested btrfs subvolumes
+> instead of walking them, and answering queries from the daemon's memory.
 
 A Linux counterpart to voidtools **Everything**: instant filename search across every
 local filesystem. It gets its speed the way Everything does, by reading filesystem

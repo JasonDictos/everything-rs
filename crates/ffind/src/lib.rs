@@ -11,3 +11,4 @@ pub mod nudge;
 pub mod out;
 pub mod walk;
 pub mod zindex;
+pub mod bindex;

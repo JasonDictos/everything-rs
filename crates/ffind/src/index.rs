@@ -39,7 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const NONE: u32 = u32::MAX;
 pub const ROOT_INO: u32 = 2;
 const BASE_MAGIC: &[u8; 8] = b"FEVRDB02";
-const LOG_MAGIC: &[u8; 8] = b"FEVRLOG2";
+const LOG_MAGIC: &[u8; 8] = b"FEVRLOG3";
 const PAGE: usize = 4096;
 
 // ---- records -----------------------------------------------------------------------
@@ -156,17 +156,29 @@ pub struct OvDir {
     pub kids: Vec<Kid>,
 }
 
+/// A changed directory stored as a difference from what the index already holds:
+/// how the log records a big directory that gained or lost a few entries.
+#[derive(Clone, Debug)]
+pub struct DirPatch {
+    pub meta: Meta,
+    /// Names no longer listed (or listed with a different inode or type).
+    pub removed: Vec<Box<[u8]>>,
+    pub added: Vec<Kid>,
+}
+
 /// One change-log record.
 #[derive(Clone, Debug, Default)]
 pub struct Delta {
     pub st: State,
     pub removed: Vec<u32>,
     pub dirs: Vec<OvDir>,
+    /// Only in records read back from the log; [`Snapshot::apply`] turns them into `dirs`.
+    pub patches: Vec<DirPatch>,
 }
 
 impl Delta {
     pub fn is_empty(&self) -> bool {
-        self.removed.is_empty() && self.dirs.is_empty()
+        self.removed.is_empty() && self.dirs.is_empty() && self.patches.is_empty()
     }
     fn encode(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(128 + self.dirs.len() * 64);
@@ -184,6 +196,26 @@ impl Delta {
             b.extend_from_slice(&m.ctime.to_le_bytes());
             b.extend_from_slice(&(d.kids.len() as u32).to_le_bytes());
             for k in &d.kids {
+                b.extend_from_slice(&k.ino.to_le_bytes());
+                b.push(k.ftype);
+                b.push(k.name.len() as u8);
+                b.extend_from_slice(&k.name);
+            }
+        }
+        b.extend_from_slice(&(self.patches.len() as u32).to_le_bytes());
+        for p in &self.patches {
+            let m = p.meta;
+            b.extend_from_slice(&m.ino.to_le_bytes());
+            b.extend_from_slice(&m.gen.to_le_bytes());
+            b.extend_from_slice(&m.mtime.to_le_bytes());
+            b.extend_from_slice(&m.ctime.to_le_bytes());
+            b.extend_from_slice(&(p.removed.len() as u32).to_le_bytes());
+            for n in &p.removed {
+                b.push(n.len() as u8);
+                b.extend_from_slice(n);
+            }
+            b.extend_from_slice(&(p.added.len() as u32).to_le_bytes());
+            for k in &p.added {
                 b.extend_from_slice(&k.ino.to_le_bytes());
                 b.push(k.ftype);
                 b.push(k.name.len() as u8);
@@ -221,7 +253,27 @@ impl Delta {
             }
             dirs.push(OvDir { meta, kids });
         }
-        (p == b.len()).then_some(Delta { st, removed, dirs })
+        let np = u32_(&mut p)? as usize;
+        let mut patches = Vec::with_capacity(np.min(1 << 20));
+        for _ in 0..np {
+            let meta = Meta { ino: u32_(&mut p)?, gen: u32_(&mut p)?, mtime: i64_(&mut p)?, ctime: i64_(&mut p)? };
+            let nr = u32_(&mut p)? as usize;
+            let mut gone = Vec::with_capacity(nr.min(1 << 20));
+            for _ in 0..nr {
+                let nl = take(&mut p, 1)?[0] as usize;
+                gone.push(take(&mut p, nl)?.into());
+            }
+            let na = u32_(&mut p)? as usize;
+            let mut added = Vec::with_capacity(na.min(1 << 20));
+            for _ in 0..na {
+                let ino = u32_(&mut p)?;
+                let h = take(&mut p, 2)?;
+                let (ftype, nl) = (h[0], h[1] as usize);
+                added.push(Kid { ino, ftype, name: take(&mut p, nl)?.into() });
+            }
+            patches.push(DirPatch { meta, removed: gone, added });
+        }
+        (p == b.len()).then_some(Delta { st, removed, dirs, patches })
     }
 }
 
@@ -663,7 +715,59 @@ impl Snapshot {
         self.base.ino().len() - masked + self.ov.dirs.values().map(|d| d.kids.len()).sum::<usize>()
     }
 
-    pub fn apply(&mut self, d: Delta) {
+    /// The directory `p` describes, rebuilt from what the index holds now.
+    fn patched(&self, p: DirPatch) -> OvDir {
+        let gone: HashSet<&[u8]> = p.removed.iter().map(|n| &**n).collect();
+        let mut kids = Vec::new();
+        if let Some(d) = self.dir(p.meta.ino) {
+            self.for_kids(d, |ino, ftype, name| {
+                if !gone.contains(name) {
+                    kids.push(Kid { ino, ftype, name: name.into() });
+                }
+            });
+        }
+        kids.extend(p.added);
+        OvDir { meta: p.meta, kids }
+    }
+
+    /// The difference between a directory's new contents and what the index holds, if
+    /// that is much smaller than the contents.
+    fn diff(&self, od: &OvDir) -> Option<DirPatch> {
+        if od.kids.len() < 32 {
+            return None;
+        }
+        let d = self.dir(od.meta.ino)?;
+        let new: HashMap<&[u8], (u32, u8)> = od.kids.iter().map(|k| (&*k.name, (k.ino, k.ftype))).collect();
+        let mut removed: Vec<Box<[u8]>> = Vec::new();
+        let mut kept: HashSet<&[u8]> = HashSet::new();
+        self.for_kids(d, |ino, ftype, name| {
+            if new.get(name) == Some(&(ino, ftype)) {
+                kept.insert(name);
+            } else {
+                removed.push(name.into());
+            }
+        });
+        let added: Vec<Kid> = od.kids.iter().filter(|k| !kept.contains(&*k.name)).cloned().collect();
+        ((removed.len() + added.len()) * 4 < od.kids.len()).then_some(DirPatch { meta: od.meta, removed, added })
+    }
+
+    pub fn apply(&mut self, mut d: Delta) {
+        let patches = std::mem::take(&mut d.patches);
+        for p in patches {
+            // Already in the overlay (a big directory that keeps changing): edit it in
+            // place instead of rebuilding the whole listing for every log record.
+            if let Some(od) = self.ov.dirs.get_mut(&p.meta.ino) {
+                if !p.removed.is_empty() {
+                    let gone: HashSet<&[u8]> = p.removed.iter().map(|n| &**n).collect();
+                    od.kids.retain(|k| !gone.contains(&*k.name));
+                }
+                od.kids.extend(p.added);
+                od.meta = p.meta;
+            } else {
+                let od = self.patched(p);
+                d.dirs.push(od);
+            }
+        }
         for r in &d.removed {
             self.ov.dirs.remove(r);
             self.ov.removed.insert(*r);
@@ -757,9 +861,14 @@ impl Snapshot {
     }
 
     pub fn resolve(&self, rel: &Path) -> Option<u32> {
+        self.resolve_from(ROOT_INO, rel)
+    }
+
+    /// Follows `rel` down from directory `start`.
+    pub fn resolve_from(&self, start: u32, rel: &Path) -> Option<u32> {
         use std::os::unix::ffi::OsStrExt;
         use std::path::Component::*;
-        let mut cur = ROOT_INO;
+        let mut cur = start;
         self.dir(cur)?;
         for comp in rel.components() {
             match comp {
@@ -997,7 +1106,7 @@ impl Snapshot {
         fallback: Fallback,
         rep: &mut Report,
     ) -> ext4::Result<Delta> {
-        let mut delta = Delta { st, removed, dirs: Vec::new() };
+        let mut delta = Delta { st, removed, dirs: Vec::new(), patches: Vec::new() };
         rep.dirs_removed = delta.removed.len();
         let mut known: HashSet<u32> = reread.iter().map(|d| d.inode.ino).collect();
         while !reread.is_empty() {
@@ -1038,8 +1147,17 @@ impl Snapshot {
         Ok(delta)
     }
 
-    pub fn encode_delta(d: &Delta) -> Vec<u8> {
-        d.encode()
+    /// Serializes a change for the log. Call it *before* applying the change: big
+    /// directories that changed a little are stored as differences from the current state.
+    pub fn encode_delta(&self, d: &Delta) -> Vec<u8> {
+        let mut out = Delta { st: d.st, removed: d.removed.clone(), dirs: Vec::new(), patches: Vec::new() };
+        for od in &d.dirs {
+            match self.diff(od) {
+                Some(p) => out.patches.push(p),
+                None => out.dirs.push(od.clone()),
+            }
+        }
+        out.encode()
     }
 
     // ---- search ------------------------------------------------------------------
@@ -1079,6 +1197,11 @@ impl Snapshot {
             access.insert(c, ok);
         }
         ok
+    }
+
+    /// The path a directory has in `view` (None if it is hidden or unreachable there).
+    pub fn path_in_view(&self, view: &View, ino: u32) -> Option<Vec<u8>> {
+        view.dir_path(self, ino, &mut HashMap::new(), 0).map(|p| p.to_vec())
     }
 
     pub fn search(&self, view: &View, scope: Scope, pat: &Pattern, sink: &Sink, threads: usize) {

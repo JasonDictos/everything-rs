@@ -13,6 +13,28 @@ pub struct Mount {
     pub point: PathBuf,
     pub fstype: String,
     pub source: String,
+    /// btrfs: the mounted subvolume's id and path. One btrfs filesystem shows the same
+    /// device number for every subvolume, so these tell its mounts apart.
+    pub subvol: Option<(u64, PathBuf)>,
+}
+
+impl Mount {
+    /// Identifies the filesystem (for btrfs: the subvolume) this mount shows. Two
+    /// mounts with the same id show the same files.
+    pub fn fs_id(&self) -> (u32, u32, String) {
+        match &self.subvol {
+            Some((id, _)) => (self.dev.0, self.dev.1, format!("{}#{id}", self.source)),
+            None => (self.dev.0, self.dev.1, self.source.clone()),
+        }
+    }
+
+    /// True if this mount shows a subdirectory, not the whole filesystem or subvolume.
+    pub fn is_partial(&self) -> bool {
+        match &self.subvol {
+            Some((_, path)) => &self.root != path,
+            None => self.root != Path::new("/"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +43,8 @@ pub enum Class {
     Ext4,
     /// ZFS: indexed from the pool's devices, following transaction groups.
     Zfs,
+    /// btrfs: indexed through the kernel's tree-search ioctl, following transaction ids.
+    Btrfs,
     /// A real local filesystem we don't parse: walked like `find`.
     Local,
     /// Pseudo, volatile, image or remote filesystems: only searched when the given
@@ -32,6 +56,7 @@ pub fn class(fstype: &str) -> Class {
     match fstype {
         "ext2" | "ext3" | "ext4" => Class::Ext4,
         "zfs" => Class::Zfs,
+        "btrfs" => Class::Btrfs,
         "proc" | "sysfs" | "devtmpfs" | "devpts" | "tmpfs" | "ramfs" | "cgroup" | "cgroup2"
         | "securityfs" | "debugfs" | "tracefs" | "pstore" | "bpf" | "mqueue" | "hugetlbfs"
         | "configfs" | "fusectl" | "autofs" | "binfmt_misc" | "efivarfs" | "nsfs"
@@ -49,6 +74,20 @@ pub fn class_of(m: &Mount) -> Class {
         return Class::Local;
     }
     class(&m.fstype)
+}
+
+/// `subvolid=` and `subvol=` from a btrfs mount's options.
+fn btrfs_subvol(opts: &str) -> Option<(u64, PathBuf)> {
+    let mut id = None;
+    let mut path = None;
+    for o in opts.split(',') {
+        if let Some(v) = o.strip_prefix("subvolid=") {
+            id = v.parse().ok();
+        } else if let Some(v) = o.strip_prefix("subvol=") {
+            path = Some(unescape(v));
+        }
+    }
+    Some((id?, path?))
 }
 
 fn unescape(s: &str) -> PathBuf {
@@ -90,6 +129,7 @@ pub fn read() -> Vec<Mount> {
             point: unescape(f[4]),
             fstype: f[sep + 1].to_string(),
             source: f[sep + 2].to_string(),
+            subvol: if f[sep + 1] == "btrfs" { f.get(sep + 3).and_then(|o| btrfs_subvol(o)) } else { None },
         };
         if let Some(&old) = by_point.get(&m.point) {
             out[old] = None;

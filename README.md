@@ -1,11 +1,11 @@
-# ffind: fast find for Linux (ext4 and ZFS)
+# ffind: fast find for Linux (ext4, ZFS and btrfs)
 
 **`ffind` is a blazing-fast file search CLI for Linux, written in Rust.** It's a `find`, `locate`,
 `mlocate` and `plocate` alternative that works like [voidtools Everything](https://www.voidtools.com/)
-on Windows. Instead of the NTFS MFT and USN journal, it reads **ext4 and ZFS metadata straight
-from the disks** and keeps an on-disk index current by following each filesystem's own change
-record: the **ext4 (jbd2) journal** and **ZFS transaction groups**. You need no `updatedb`
-cron job and no inotify watches, and results are never stale.
+on Windows. Instead of the NTFS MFT and USN journal, it reads **ext4, ZFS and btrfs metadata
+directly** and keeps an on-disk index current by following each filesystem's own change
+record: the **ext4 (jbd2) journal**, **ZFS transaction groups** and **btrfs transaction ids**.
+You need no `updatedb` cron job and no inotify watches, and results are never stale.
 
 ```sh
 ffind nginx.conf                 # where is it, on any disk
@@ -28,7 +28,7 @@ ffind --mtime -15m -t f '*'      # files changed in the last 15 minutes
 Measured on a desktop with two NVMe ext4 filesystems (4.8M files), an 8-SSD ZFS stripe
 (1.4M files) and a degraded RAID-Z2 pool of hard drives (0.8M files). First index builds
 took 6.5 s (ext4), 2 s (SSD pool) and 47 s (HDD pool). After that a catch-up takes
-milliseconds. See [USAGE.md](USAGE.md#how-it-works).
+milliseconds. On a second machine, a btrfs `/home` with 4.4M files indexed in 0.8 s. See [USAGE.md](USAGE.md#how-it-works).
 
 ## Features
 
@@ -43,6 +43,10 @@ milliseconds. See [USAGE.md](USAGE.md#how-it-works).
 - **ZFS transaction-group cursor**: every ZFS block pointer records the txg it was born
   in. A catch-up walks the dataset's object table and skips everything not newer than
   the saved txg, the way `zfs send -i` finds changes, so it reads only what changed.
+- **btrfs indexing with a transaction cursor**: reads each mounted subvolume through
+  the kernel's tree-search ioctl (the mechanism behind `btrfs subvolume find-new`), so
+  every RAID profile works. A search with a minimum transaction id skips all older tree
+  nodes. Nested subvolumes and snapshots are walked.
 - **On-disk database**: an mmap'd base index plus an append-only, CRC-checked change log,
   compacted automatically.
 - **Optional daemon** (`ffind --watch`, or `./install.sh --service`): keeps the indexes
@@ -55,7 +59,7 @@ milliseconds. See [USAGE.md](USAGE.md#how-it-works).
 - **find-style filters**: type (`-t f d l`), size, mtime, exact name, limit, sort,
   NUL-separated output for `xargs -0`.
 - **Streaming, parallel output** from every filesystem at once.
-- **Everything else is still searched** (XFS, btrfs, FAT, /tmp): a work-stealing
+- **Everything else is still searched** (XFS, FAT, /tmp): a work-stealing
   parallel `getdents` walker, typically 5-15x faster than `find`.
 - **An admin tool**: it indexes the whole system. The database is root-only (mode 0600).
   Without the daemon, non-root users only get what they can walk themselves. With it,
@@ -82,7 +86,7 @@ it, `ffind` still works, using the parallel walk.
 - [USAGE.md](USAGE.md): user guide covering patterns, options, advanced examples, how
   it works, the daemon, permissions
 - [PLAN.md](PLAN.md): design notes (ext4 on-disk format, the jbd2 journal, and plans
-  for btrfs, XFS and a GUI or tray front end)
+  for XFS)
 - `ffind --help`
 
 ## Repository layout
@@ -93,6 +97,7 @@ it, `ffind` still works, using the parallel walk.
 | [`crates/ffind-tray`](crates/ffind-tray) | the tray search app (Rust + QML) |
 | [`crates/ext4`](crates/ext4) | read-only ext4 + jbd2 parser |
 | [`crates/zfs`](crates/zfs) | read-only OpenZFS on-disk parser with birth-txg change traversal |
+| [`crates/btrfs`](crates/btrfs) | btrfs tree-search reader with a transaction-id cursor |
 | [`crates/ext4scan`](crates/ext4scan), [`crates/zfsscan`](crates/zfsscan) | debugging tools: dump a namespace from raw metadata |
 
 Tests, all compared against `find`:
@@ -101,6 +106,9 @@ Tests, all compared against `find`:
 - `tests/e2e.sh`: 31 index, journal and sweep scenarios on ext4 images (no root needed).
 - `tests/daemon.sh`: 22 checks of the query socket as an ordinary user (needs root to
   start the daemon): filtering, the trusted group, Ctrl-C, concurrent clients.
+- `tests/btrfs.sh`: 26 checks on throwaway loop images (needs root and a kernel with
+  btrfs): RAID1, nested subvolumes, snapshots, a subvolume mounted on its own, renames,
+  moves, deletes, a 30k-entry directory.
 - `tests/zfs.sh`: 50 checks on throwaway file-backed pools (needs root): seven pool
   layouts, a degraded RAID-Z, child datasets, renames, moved trees, deletes, rollback.
 

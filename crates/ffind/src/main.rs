@@ -9,6 +9,7 @@ use ffind::mounts::{self, Class, Mount};
 use ffind::nudge::Nudge;
 use ffind::out::{self, ft, Cmp, OutOpts, Sink};
 use ffind::walk;
+use ffind::bindex::{self, BtrfsSrc};
 use ffind::zindex::{Stop, ZfsSrc};
 
 mod daemon;
@@ -28,7 +29,7 @@ macro_rules! outln {
     }};
 }
 
-const HELP: &str = r#"ffind - instant file-name search (raw ext4 and ZFS indexes that follow the journal)
+const HELP: &str = r#"ffind - instant file-name search (ext4, ZFS and btrfs indexes that follow the journal)
 
 USAGE
   ffind [OPTIONS] <NAME>            search every indexed filesystem
@@ -55,11 +56,11 @@ OPTIONS
   -s, --sort           sort output by path (otherwise streamed as found)
   -c, --count          print only the number of matches
   -0, --null           NUL-terminate results (for xargs -0)
-  -I, --indexed-only   global search skips filesystems without an index (btrfs, xfs,
-                       vfat, /tmp, ...) instead of walking them
+  -I, --indexed-only   global search skips filesystems without an index (xfs, vfat,
+                       /tmp, ...) instead of walking them
       --no-index       never use the raw index (pure parallel walk)
       --rebuild        discard saved indexes and rebuild
-      --status         show index and cursor state for each ext4 and ZFS filesystem
+      --status         show index and cursor state for each ext4, ZFS and btrfs filesystem
       --stats          timing breakdown on stderr
       --no-sync        don't force a journal/txg commit first (results may lag ~5 s)
       --sync-wait MS   how long to wait for that commit (default 100)
@@ -96,6 +97,9 @@ HOW IT WORKS (no daemon)
   too). The cursor is a transaction group: every block pointer records the txg it was
   born in, so a catch-up walks the dataset's object table and skips everything not
   newer than the saved txg. `zpool sync` is the commit nudge.
+  btrfs (as root): reads each mounted subvolume through the kernel's tree-search ioctl.
+  The cursor is a transaction id: the search skips every tree node older than it.
+  Nested subvolumes and snapshots are walked. `syncfs` is the commit nudge.
   --watch SECS runs the same catch-up in a loop, as a daemon (see USAGE.md).
   Other filesystems, or no permission: a parallel getdents walk, like find.
   Non-root users only see entries in directories they can read.
@@ -315,6 +319,9 @@ struct Loaded {
     /// What to persist: a whole new base, or one log record.
     persist: Persist,
     lock: Option<std::fs::File>,
+    /// btrfs: the index directory mounted at the mount point (the index covers the whole
+    /// subvolume, and mountinfo's root there is a path in the top-level volume).
+    view_root: Option<u32>,
 }
 
 enum Persist {
@@ -327,7 +334,7 @@ enum Persist {
 /// can't decode. `ino` maps the kernel's inode numbers to the index's.
 fn list_via_mount(m: &Mount, ino: impl Fn(u64) -> u32 + Sync) -> impl Fn(&[u8]) -> Option<Vec<Kid>> + Sync {
     let point = m.point.clone();
-    let bind_root = m.root != Path::new("/");
+    let bind_root = m.is_partial();
     move |ip: &[u8]| -> Option<Vec<Kid>> {
         if bind_root {
             return None;
@@ -348,7 +355,8 @@ fn list_via_mount(m: &Mount, ino: impl Fn(u64) -> u32 + Sync) -> impl Fn(&[u8]) 
     }
 }
 
-/// ZFS is indexed only when we can read the pool's devices (root, in practice).
+/// ZFS and btrfs are indexed only as root: ZFS reads the pool's devices, and the btrfs
+/// tree-search ioctl needs CAP_SYS_ADMIN.
 fn zfs_readable() -> bool {
     (unsafe { libc::geteuid() } == 0) || PRELOADED.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -394,12 +402,13 @@ fn wants_compaction(s: &Snapshot) -> bool {
         return true;
     }
     let base = s.base.mapped_bytes() as u64;
-    s.log_bytes > (base / 8).max(8 << 20) || s.overlay_dirs() > (s.base.dirs().len() / 8).max(4096)
+    // Every log record is replayed by each run, so a long log is folded in as well.
+    s.log_bytes > (base / 8).max(8 << 20) || s.overlay_dirs() > (s.base.dirs().len() / 8).max(4096) || s.log_records > 1024
 }
 
 impl Dbs {
     fn get(&self, m: &Mount) -> Result<Arc<Loaded>, String> {
-        let key = (m.dev.0, m.dev.1, m.source.clone());
+        let key = m.fs_id();
         let cell = self.cells.lock().unwrap().entry(key).or_default().clone();
         cell.get_or_init(|| self.load(m).map(Arc::new)).clone()
     }
@@ -457,25 +466,63 @@ impl Dbs {
             (Some(mut snap), Some((report, delta))) => {
                 let persist = match delta {
                     Some(d) => {
-                        let bytes = Snapshot::encode_delta(&d);
+                        let bytes = snap.encode_delta(&d);
                         snap.apply(d);
                         Persist::Append(bytes)
                     }
                     None => Persist::Nothing,
                 };
-                Ok(Loaded { snap, files, report, open, nudge, persist, lock })
+                Ok(Loaded { snap, files, report, open, nudge, persist, lock, view_root: None })
             }
             _ => {
                 let (snap, mut report) = Snapshot::build_zfs(&mut src, self.threads, &fallback)?;
                 report.mode = why;
-                Ok(Loaded { snap, files, report, open, nudge, persist: Persist::Base, lock })
+                Ok(Loaded { snap, files, report, open, nudge, persist: Persist::Base, lock, view_root: None })
             }
         }
     }
 
+    /// btrfs: read the live tree through the kernel, following transaction ids.
+    fn load_btrfs(&self, m: &Mount) -> Result<Loaded, String> {
+        let t = Instant::now();
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.cache_dir);
+        }
+        let src = BtrfsSrc::open(&m.point)?;
+        let view_root = src.sv.opened_ino().ok().and_then(bindex::index_ino);
+        let files = DbFiles::new(&self.cache_dir, &src.db_name());
+        let lock = if self.readonly { None } else { Dbs::lock(&files) };
+        let snap = if self.rebuild { None } else { Snapshot::open(&files, &src.uuid()) };
+        let open = t.elapsed();
+        let nudge = self.nudges.get(&m.dev).map(|n| n.wait(self.deadline));
+        let mut why = "full build (no database yet)".to_string();
+        if let Some(mut snap) = snap {
+            match snap.catch_up_btrfs(&src, self.threads) {
+                Ok((report, delta)) => {
+                    let persist = match delta {
+                        Some(d) => {
+                            let bytes = snap.encode_delta(&d);
+                            snap.apply(d);
+                            Persist::Append(bytes)
+                        }
+                        None => Persist::Nothing,
+                    };
+                    return Ok(Loaded { snap, files, report, open, nudge, persist, lock, view_root });
+                }
+                Err(e) => why = format!("full build ({e})"),
+            }
+        }
+        let (snap, mut report) = Snapshot::build_btrfs(&src, self.threads)?;
+        report.mode = why;
+        Ok(Loaded { snap, files, report, open, nudge, persist: Persist::Base, lock, view_root })
+    }
+
     fn load(&self, m: &Mount) -> Result<Loaded, String> {
-        if mounts::class(&m.fstype) == Class::Zfs {
-            return self.load_zfs(m);
+        match mounts::class(&m.fstype) {
+            Class::Zfs => return self.load_zfs(m),
+            Class::Btrfs => return self.load_btrfs(m),
+            _ => {}
         }
         let t = Instant::now();
         let dev = mounts::device_path(m);
@@ -494,7 +541,7 @@ impl Dbs {
         let rebuild = |why: String| -> Result<Loaded, String> {
             let (snap, mut report) = Snapshot::build(&fs, self.threads, &fallback).map_err(|e| e.to_string())?;
             report.mode = why;
-            Ok(Loaded { snap, files: DbFiles::new(&self.cache_dir, &fs.sb.uuid_string()), report, open, nudge, persist: Persist::Base, lock: None })
+            Ok(Loaded { snap, files: DbFiles::new(&self.cache_dir, &fs.sb.uuid_string()), report, open, nudge, persist: Persist::Base, lock: None, view_root: None })
         };
         let mut loaded = match snap {
             None => rebuild("full build (no database yet)".into())?,
@@ -502,13 +549,13 @@ impl Dbs {
                 Ok((report, delta)) => {
                     let persist = match delta {
                         Some(d) => {
-                            let bytes = Snapshot::encode_delta(&d);
+                            let bytes = snap.encode_delta(&d);
                             snap.apply(d);
                             Persist::Append(bytes)
                         }
                         None => Persist::Nothing,
                     };
-                    Loaded { snap, files: DbFiles::new(&self.cache_dir, &fs.sb.uuid_string()), report, open, nudge, persist, lock: None }
+                    Loaded { snap, files: DbFiles::new(&self.cache_dir, &fs.sb.uuid_string()), report, open, nudge, persist, lock: None, view_root: None }
                 }
                 Err(e) => rebuild(format!("full build (catch-up failed: {e})"))?,
             },
@@ -518,11 +565,13 @@ impl Dbs {
         Ok(loaded)
     }
 
-    fn save_all(&self, stats: bool) {
-        let cells: Vec<Cell> = self.cells.lock().unwrap().values().cloned().collect();
-        for c in cells {
+    /// Persists what the loaded databases caught up on. `want` can hold a database back
+    /// (the daemon batches small changes rather than writing on every poll).
+    fn save_all(&self, stats: bool, want: &mut dyn FnMut(&(u32, u32, String), &Loaded) -> bool) {
+        let cells: Vec<((u32, u32, String), Cell)> = self.cells.lock().unwrap().iter().map(|(k, c)| (k.clone(), c.clone())).collect();
+        for (key, c) in cells {
             let Some(Ok(l)) = c.get() else { continue };
-            if l.lock.is_none() {
+            if l.lock.is_none() || !want(&key, l) {
                 continue;
             }
             let t = Instant::now();
@@ -593,7 +642,7 @@ fn plan(cfg: &Cfg, mounts: &[Mount]) -> (Vec<Src>, Vec<String>) {
         !cfg.no_index
             && match mounts::class(&m.fstype) {
                 Class::Ext4 => true,
-                Class::Zfs => cfg.image.is_none() && zfs_readable(),
+                Class::Zfs | Class::Btrfs => cfg.image.is_none() && zfs_readable(),
                 _ => false,
             }
     };
@@ -601,18 +650,18 @@ fn plan(cfg: &Cfg, mounts: &[Mount]) -> (Vec<Src>, Vec<String>) {
         None => {
             let mut seen = HashSet::new();
             let mut ext: Vec<&Mount> = mounts.iter().filter(|m| usable(m)).collect();
-            ext.sort_by_key(|m| (m.root != Path::new("/"), m.point.as_os_str().len()));
+            ext.sort_by_key(|m| (m.is_partial(), m.point.as_os_str().len()));
             for m in ext {
-                if seen.insert((m.dev, m.source.clone())) {
+                if seen.insert(m.fs_id()) {
                     srcs.push(Src::Index { m: m.clone(), scope: IScope::All });
                 }
             }
             for m in mounts {
                 match mounts::class_of(m) {
-                    Class::Local | Class::Ext4 | Class::Zfs if cfg.no_index || (cfg.all_fs && !usable(m)) => {
+                    Class::Local | Class::Ext4 | Class::Zfs | Class::Btrfs if cfg.no_index || (cfg.all_fs && !usable(m)) => {
                         srcs.push(Src::Walk { root: m.point.clone(), rec: true });
                     }
-                    Class::Local | Class::Zfs if !usable(m) => skipped.push(format!("{} ({})", m.point.display(), m.fstype)),
+                    Class::Local | Class::Zfs | Class::Btrfs if !usable(m) => skipped.push(format!("{} ({})", m.point.display(), m.fstype)),
                     _ => {}
                 }
             }
@@ -640,16 +689,16 @@ fn plan(cfg: &Cfg, mounts: &[Mount]) -> (Vec<Src>, Vec<String>) {
 }
 
 /// Directories of `m`'s filesystem that other mounts cover.
-fn hidden_dirs(s: &Snapshot, m: &Mount, mounts: &[Mount]) -> HashSet<u32> {
+fn hidden_dirs(m: &Mount, mounts: &[Mount], resolve_in: &dyn Fn(&Path) -> Option<u32>) -> HashSet<u32> {
     let mut h = HashSet::new();
     for n in mounts::below(mounts, &m.point) {
         if let Ok(rel) = n.point.strip_prefix(&m.point) {
             // A directory bind-mounted onto itself (systemd's ProtectSystem does this to
             // /usr and /etc) still shows the same files: nothing is hidden.
-            if n.dev == m.dev && n.source == m.source && n.root == m.root.join(rel) {
+            if n.fs_id() == m.fs_id() && n.root == m.root.join(rel) {
                 continue;
             }
-            if let Some(ino) = s.resolve(&m.root.join(rel)) {
+            if let Some(ino) = resolve_in(rel) {
                 h.insert(ino);
             }
         }
@@ -701,19 +750,23 @@ fn run(src: &Src, cx: &Ctx) {
                 }
             };
             let snap = &loaded.snap;
-            let Some(root) = snap.resolve(&m.root) else { return };
+            // A path relative to the mount point -> the directory in the index.
+            let resolve_in = |rel: &Path| -> Option<u32> {
+                match loaded.view_root {
+                    Some(r) => snap.resolve_from(r, rel),
+                    None => snap.resolve(&m.root.join(rel)),
+                }
+            };
+            let Some(root) = resolve_in(Path::new("")) else { return };
             let view = View {
                 point: if m.point == Path::new("/") { Vec::new() } else { m.point.as_os_str().as_bytes().to_vec() },
                 root,
-                hidden: hidden_dirs(snap, m, cx.mounts),
+                hidden: hidden_dirs(m, cx.mounts, &resolve_in),
                 check_access: cx.cfg.image.is_none()
                     && unsafe { libc::getuid() } != 0
                     && !TRUSTED.load(std::sync::atomic::Ordering::Relaxed),
             };
-            let resolve = |p: &Path| -> Option<u32> {
-                let rel = p.strip_prefix(&m.point).ok()?;
-                snap.resolve(&m.root.join(rel))
-            };
+            let resolve = |p: &Path| -> Option<u32> { resolve_in(p.strip_prefix(&m.point).ok()?) };
             let tq = Instant::now();
             let sc = match scope {
                 IScope::All => Some(Scope::All),
@@ -721,7 +774,28 @@ fn run(src: &Src, cx: &Ctx) {
                 IScope::Subtree(p) => resolve(p).map(Scope::Subtree),
             };
             match sc {
-                Some(sc) => snap.search(&view, sc, &cx.pat, cx.sink, cx.cfg.threads),
+                Some(sc) => {
+                    snap.search(&view, sc, &cx.pat, cx.sink, cx.cfg.threads);
+                    // btrfs: subvolumes and snapshots nested in this one have their own
+                    // inode numbers and aren't in its index. Walk the ones in scope.
+                    if loaded.view_root.is_some() && !matches!(scope, IScope::Children(_)) {
+                        for (dir, name) in snap.nested_subvolumes() {
+                            let Some(mut p) = snap.path_in_view(&view, dir) else { continue };
+                            if p.last() != Some(&b'/') {
+                                p.push(b'/');
+                            }
+                            p.extend_from_slice(&name);
+                            let p = PathBuf::from(std::ffi::OsStr::from_bytes(&p));
+                            let wanted = match scope {
+                                IScope::Subtree(top) => p.starts_with(top),
+                                _ => true,
+                            };
+                            if wanted && !cx.prune.contains(&p) {
+                                walk::walk(p, true, &cx.prune, &cx.pat, cx.sink, cx.cfg.threads);
+                            }
+                        }
+                    }
+                }
                 None => {
                     // Not in the database (yet): walk it.
                     if let IScope::Children(p) | IScope::Subtree(p) = scope {
@@ -777,7 +851,7 @@ fn status(cfg: &Cfg, mounts: &[Mount]) -> u8 {
     outln!("database dir: {}", dir.display());
     let mut seen = HashSet::new();
     for m in mounts.iter().filter(|m| mounts::class(&m.fstype) == Class::Ext4) {
-        if !seen.insert(m.dev) {
+        if !seen.insert(m.fs_id()) {
             continue;
         }
         let dev = mounts::device_path(m);
@@ -832,8 +906,39 @@ fn status(cfg: &Cfg, mounts: &[Mount]) -> u8 {
             None => outln!("  database: none yet (built on first search)"),
         }
     }
+    for m in mounts.iter().filter(|m| mounts::class(&m.fstype) == Class::Btrfs) {
+        if !seen.insert(m.fs_id()) {
+            continue;
+        }
+        outln!("\n{} (btrfs subvolume {} on {})", m.point.display(), m.root.display(), m.source);
+        let src = match BtrfsSrc::open(&m.point) {
+            Ok(s) => s,
+            Err(e) => {
+                outln!("  {e}  (searches here fall back to walking)");
+                continue;
+            }
+        };
+        let now = src.sv.generation().unwrap_or(0);
+        outln!("  subvolume id {}, current transaction {now}", src.sv.id);
+        let files = DbFiles::new(&dir, &src.db_name());
+        match Snapshot::open(&files, &src.uuid()) {
+            Some(s) => {
+                outln!(
+                    "  database: {} ({:.1} MiB) + log ({} records, {} KiB): {} dirs, {} entries",
+                    files.base.display(),
+                    s.base.mapped_bytes() as f64 / 1048576.0,
+                    s.log_records,
+                    s.log_bytes / 1024,
+                    s.dir_count(),
+                    s.entry_count()
+                );
+                outln!("  cursor: transaction {} -> {} to scan; {} nested subvolumes are walked", s.st.txg, now.saturating_sub(s.st.txg) + 1, s.nested_subvolumes().len());
+            }
+            None => outln!("  database: none yet (built on first search)"),
+        }
+    }
     for m in mounts.iter().filter(|m| mounts::class(&m.fstype) == Class::Zfs) {
-        if !seen.insert(m.dev) {
+        if !seen.insert(m.fs_id()) {
             continue;
         }
         outln!("\n{} (zfs dataset {})", m.point.display(), m.source);
@@ -901,6 +1006,7 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
         }
     }
     let mut failed: HashSet<PathBuf> = HashSet::new();
+    let mut saved: HashMap<(u32, u32, String), Instant> = HashMap::new();
     let mut first = true;
     loop {
         if server > 0 {
@@ -955,7 +1061,19 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
                 };
             }
         }
-        dbs.save_all(false);
+        // Searches catch up by themselves, so a change needn't be on disk at once. Write
+        // big changes right away and small ones at most every 30 s: a directory that
+        // changes all the time (a browser cache) then doesn't grow the log on every poll.
+        let now = Instant::now();
+        dbs.save_all(false, &mut |key, l| {
+            let big = matches!(l.persist, Persist::Base) || l.report.dirs_reread + l.report.dirs_removed >= 256;
+            let due = saved.get(key).is_none_or(|t: &Instant| now.duration_since(*t) >= Duration::from_secs(30));
+            if matches!(l.persist, Persist::Nothing) || !(big || due) {
+                return false;
+            }
+            saved.insert(key.clone(), now);
+            true
+        });
         first = false;
         std::thread::sleep(every);
     }
@@ -990,7 +1108,11 @@ fn start_nudges(srcs: &[Src]) -> HashMap<(u32, u32), Nudge> {
             if nudges.contains_key(&m.dev) {
                 continue;
             }
-            let n = if mounts::class(&m.fstype) == Class::Zfs {
+            let n = if mounts::class(&m.fstype) == Class::Btrfs {
+                // btrfs keeps recent directory updates in memory ("delayed items") until
+                // a commit; the tree search only sees them afterwards.
+                Nudge::start(&m.point)
+            } else if mounts::class(&m.fstype) == Class::Zfs {
                 Nudge::start_zpool_sync(m.source.split('/').next().unwrap_or(&m.source))
             } else if std::fs::File::open(mounts::device_path(m)).is_ok() {
                 Nudge::start(&m.point)
@@ -1100,6 +1222,7 @@ fn search(mut cfg: Cfg, t0: Instant, pre: Option<(Vec<Mount>, Dbs)>) -> u8 {
             point: mp.clone(),
             fstype: "ext4".into(),
             source: img.to_string_lossy().into_owned(),
+            subvol: None,
         }];
     } else if let Some(p) = &cfg.path {
         match std::fs::canonicalize(p) {
@@ -1184,7 +1307,7 @@ fn search(mut cfg: Cfg, t0: Instant, pre: Option<(Vec<Mount>, Dbs)>) -> u8 {
         eprintln!("[total] {matched} matches, {written} lines written, {:.1} ms to last result", ms(t0.elapsed()));
     }
     if !served {
-        dbs.save_all(cfg.stats);
+        dbs.save_all(cfg.stats, &mut |_, _| true);
     }
     if matched > 0 {
         0

@@ -1,9 +1,10 @@
 # ffind user guide
 
-Instant file-name search for Linux. ext2/3/4 and ZFS filesystems are read straight from
-their on-disk metadata and kept current through a cursor on each one's own change
-record: the ext4 journal, and ZFS transaction groups. Every other filesystem falls back
-to a parallel directory walk, which is already much faster than `find`.
+Instant file-name search for Linux. ext2/3/4, ZFS and btrfs filesystems are indexed
+from their own metadata and kept current through a cursor on each one's change record:
+the ext4 journal, ZFS transaction groups, and btrfs transaction ids. Every other
+filesystem falls back to a parallel directory walk, which is already much faster than
+`find`.
 
 ```
 ffind [OPTIONS] <NAME>            search every indexed filesystem
@@ -119,7 +120,7 @@ ffind -t f '*.log' --size +100M -0 | xargs -0 du -h | sort -h
 ffind -x Dockerfile | while read -r f; do grep -l 'FROM alpine' "$f"; done
 ```
 
-**XFS, btrfs, USB disks, /tmp and other non-indexed filesystems**
+**XFS, USB disks, /tmp and other non-indexed filesystems**
 
 A global search walks them in parallel, alongside the indexes. Network, overlay and
 pseudo filesystems are only searched when you give a path inside them.
@@ -136,7 +137,8 @@ ffind /mnt/nfs -r '*.iso'           # a path on any filesystem is walked
 |---|---|---|
 | ext2/3/4 | Reads all inode tables (bitmap-guided) and directory blocks in parallel straight from the block device, then saves an on-disk database | Opens the database with `mmap` (under 2 ms), follows the jbd2 journal from the saved cursor, and re-reads only the directories whose inodes were logged since |
 | ZFS (as root) | Finds the pool's disks by their labels, takes the newest uberblock, and reads the dataset's object table and every directory (ZAP object) in parallel from the disks | Walks the object table from the newest uberblock, skipping every block not born after the saved transaction group, and re-reads only the directories that changed |
-| Everything else (XFS, btrfs, NFS, ...), or no permission to read the disks | Parallel `getdents` walk with work stealing; never crosses mounts or follows symlinks | Same |
+| btrfs (as root) | Reads every directory of the mounted subvolume through the kernel's tree-search ioctl, breadth-first and in parallel | Asks the same ioctl for tree nodes written since the saved transaction id, and re-reads the directories whose inode changed |
+| Everything else (XFS, NFS, ...), or no permission to read the disks | Parallel `getdents` walk with work stealing; never crosses mounts or follows symlinks | Same |
 
 **No daemon needed.** Each run keeps the database current by itself:
 
@@ -169,6 +171,19 @@ ffind /mnt/nfs -r '*.iso'           # a path on any filesystem is walked
   - Datasets on spinning disks: the first build seeks a lot (47 s for 800k files on a
     degraded RAID-Z2 here), and every search reads the labels and nudges the pool, which
     wakes sleeping disks. Use `--no-sync`, or give a path elsewhere, to avoid that.
+- **btrfs cursor:** every btrfs tree node records the transaction that last wrote it,
+  and a tree search with a minimum transaction id never descends into older nodes
+  (`btrfs subvolume find-new` works the same way). The saved transaction id is the
+  cursor. A changed directory is recognised by its inode's change counter and
+  timestamps, and re-read whole.
+  - It goes through the kernel, not the raw disk, so every RAID profile, multi-device
+    layout and checksum type works.
+  - btrfs keeps recent directory updates in memory until a commit, so the commit nudge
+    is a `syncfs`, as on ext4. That matters with a long `commit=` mount option.
+  - Each mounted subvolume has its own index. Subvolumes and snapshots nested inside
+    one (not mounted separately) are listed, and their contents are walked.
+  - A directory with 100k+ entries that changes constantly (a browser cache) is
+    re-read on each search, which costs tens of milliseconds.
 - Output streams as results are found, from all filesystems at once. Use `-s` to sort.
 - Directories that ext4's checksums reject (for example torn by a concurrent write) are
   retried, then read through the mount with `getdents`.
@@ -184,6 +199,7 @@ Typical numbers on a desktop with 4.8M files on two NVMe ext4 filesystems, 1.4M 
 | First index build, ZFS on SSDs (1.4M files) | 2.0 s | - |
 | First index build, ZFS RAID-Z2 on HDDs (0.8M files) | 47 s | - |
 | Name search, all five filesystems, warm (`ffind passwd`, 4125 hits) | 0.06-0.08 s | several seconds |
+| First index build, btrfs `/home` on NVMe (4.4M files, second machine) | 0.8 s | - |
 | ext4 catch-up after creating 50,000 files | 28 ms | - |
 | ZFS catch-up after a few changes | 3-6 ms (plus ~40 ms for the nudge) | - |
 | Unprivileged fallback walk of the ext4 filesystems | 0.16 s (cached) | 2.4 s |
@@ -193,8 +209,9 @@ Typical numbers on a desktop with 4.8M files on two NVMe ext4 filesystems, 1.4M 
 `ffind --watch SECS`, run as root, does two things:
 
 - **Keeps the indexes current.** It runs the catch-up in a loop for every indexed
-  filesystem, polling the ext4 journal and the ZFS uberblocks. It never forces a commit,
-  and an idle poll costs a few small reads.
+  filesystem, polling the ext4 journal, the ZFS uberblocks and the btrfs transaction id. It
+  never forces a commit, and an idle poll costs a few small reads. Small changes are
+  written to the database at most every 30 s (searches catch up by themselves).
 - **Answers searches from any user** on the Unix socket `/run/ffind.sock`. When you run
   `ffind` without root it sends its arguments there, and the results are written
   straight to your terminal or pipe. If no daemon is running, `ffind` walks instead.
@@ -262,8 +279,9 @@ systems should run it as root, which keeps the index root-only (0600) in `/var/c
 Without either, ext4 is walked, which is still parallel and typically several times
 faster than `find`.
 
-ZFS needs root: the pool's member disks are found and read directly. For a non-root
-user a ZFS dataset is treated like any other non-indexed filesystem (walked when you
+ZFS and btrfs need root: ZFS reads the pool's member disks directly, and the btrfs
+tree-search ioctl is root-only. For a non-root user without the daemon they are treated
+like any other non-indexed filesystem (walked when you
 give a path in it, or with `-A`).
 
 ### Status

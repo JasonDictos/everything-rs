@@ -139,7 +139,7 @@ fn main() {
             d.dirs.push(OvDir { meta: Meta { ino: r.ino, gen: 0, mtime: round, ctime: 0 }, kids });
         }
         total_dirs += d.dirs.len();
-        let bytes = Snapshot::encode_delta(&d);
+        let bytes = snap.encode_delta(&d);
         let t = Instant::now();
         let len = index::append_log(&files.log, gen, &bytes).unwrap();
         let app = ms(t);
