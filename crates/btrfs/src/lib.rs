@@ -305,6 +305,12 @@ impl Subvolume {
         }
     }
 
+    /// Whether inode `ino` still exists in this subvolume.
+    pub fn inode_exists(&self, ino: u64, buf: &mut Buf) -> io::Result<bool> {
+        let r = Range { min: (ino, INODE_ITEM, 0), max: (ino, INODE_ITEM, 0), min_transid: 0 };
+        Ok(self.search_n(&r, 1, buf, |_| {})?.0 > 0)
+    }
+
     /// Inode number of the directory this handle was opened on.
     pub fn opened_ino(&self) -> io::Result<u64> {
         use std::os::unix::fs::MetadataExt;

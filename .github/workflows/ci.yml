@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build and unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Unit tests
+        run: cargo test --release --locked
+
+  ext4-images:
+    name: ext4 (images, no root)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Raw parser against find, 12 mkfs variants
+        run: tests/oracle.sh "$RUNNER_TEMP/oracle"
+      - name: Index, journal and sweep scenarios
+        run: tests/e2e.sh "$RUNNER_TEMP/e2e"
+
+  live:
+    name: ${{ matrix.fs }} (mounted, random churn)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, zfs, btrfs]
+    env:
+      LIVE_REQUIRE: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install filesystem tools
+        run: |
+          sudo apt-get update -q
+          case "${{ matrix.fs }}" in
+            zfs)   sudo apt-get install -y -q zfsutils-linux && sudo modprobe zfs ;;
+            btrfs) sudo apt-get install -y -q btrfs-progs && sudo modprobe btrfs ;;
+            ext4)  sudo apt-get install -y -q e2fsprogs ;;
+          esac
+      - run: cargo build --release --locked
+      - name: Stress test, seed 1
+        run: tests/live.sh ${{ matrix.fs }} "$RUNNER_TEMP/live"
+      - name: Stress test, seed from the run number
+        env:
+          LIVE_SEED: ${{ github.run_number }}
+        run: tests/live.sh ${{ matrix.fs }} "$RUNNER_TEMP/live"
+      - name: Scenario suite
+        if: matrix.fs != 'ext4'
+        run: tests/${{ matrix.fs }}.sh "$RUNNER_TEMP/scenarios"
+
+  daemon:
+    name: Daemon socket
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Searches from an ordinary user through the root daemon
+        run: tests/daemon.sh "$RUNNER_TEMP/daemon"
+
+  tray:
+    name: Tray app (Qt 6)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Qt 6
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q g++ qt6-base-dev qt6-declarative-dev qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qt-labs-platform
+      - run: cargo build --release --locked -p ffind-tray
+      - run: cargo test --release --locked -p ffind-tray

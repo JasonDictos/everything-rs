@@ -254,13 +254,19 @@ impl Journal {
         if from.pos < self.first || from.pos >= self.last {
             return Ok(Walk::Gap);
         }
-        let (end, txns, blocks, started) = self.walk_raw(fs, from, true)?;
-        if started {
-            return Ok(if txns == 0 { Walk::Unchanged(from) } else { Walk::Changed { end, txns, blocks } });
+        // The true end of the log, found from the journal superblock and the live
+        // transactions. Those blocks are always current in the page cache.
+        //
+        // Blocks behind the log's tail are not: when the log wraps, jbd2 writes journal
+        // *data* blocks straight to disk, so a position that once held a descriptor can
+        // still show it in the cache after being overwritten. A walk from an old cursor
+        // can then follow a chain of transactions that is no longer there. Such a chain
+        // never arrives at the true end, so that is the test for trusting a walk.
+        let head = self.head(fs)?;
+        if head.seq == from.seq {
+            return Ok(Walk::Unchanged(from));
         }
-        // Nothing at the cursor continues our sequence. Either nothing has been committed
-        // since (the head is still where we left it), or the log lapped us.
-        let h = self.head(fs)?;
-        Ok(if h.seq == from.seq { Walk::Unchanged(h) } else { Walk::Gap })
+        let (end, txns, blocks, _) = self.walk_raw(fs, from, true)?;
+        Ok(if txns > 0 && end.seq == head.seq { Walk::Changed { end, txns, blocks } } else { Walk::Gap })
     }
 }

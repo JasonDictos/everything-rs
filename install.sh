@@ -11,12 +11,15 @@
 #                              user without sudo (every user then sees every file name)
 #   ./install.sh --tray        also build and install the tray search app (needs the Qt 6
 #                              development packages) and start it at login
+#   ./install.sh --prebuilt F  install the ffind binary F instead of building one (for
+#                              machines without a Rust toolchain: build elsewhere, copy)
 #   ./install.sh --uninstall   remove the binaries, the service and the cached databases
 set -euo pipefail
 
 prefix=/usr/local
 setcap=0
 service=0
+prebuilt=""
 tray=0
 uninstall=0
 while [[ $# -gt 0 ]]; do
@@ -26,8 +29,9 @@ while [[ $# -gt 0 ]]; do
         --setcap) setcap=1 ;;
         --service) service=1 ;;
         --tray) tray=1 ;;
+        --prebuilt) prebuilt="$(realpath "${2:?--prebuilt needs a file}")"; shift ;;
         --uninstall) uninstall=1 ;;
-        -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "install.sh: unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -58,15 +62,21 @@ if [[ $uninstall -eq 1 ]]; then
 fi
 
 [[ "$(uname -s)" == Linux ]] || { echo "ffind only supports Linux" >&2; exit 1; }
-command -v cargo >/dev/null || {
-    echo "cargo not found: install Rust from https://rustup.rs and re-run" >&2
-    exit 1
-}
-
-echo "building ffind (release)..."
-cargo build --release --locked -p ffind
+if [[ -n "$prebuilt" ]]; then
+    "$prebuilt" --help >/dev/null || { echo "$prebuilt does not run on this machine" >&2; exit 1; }
+    built="$prebuilt"
+else
+    command -v cargo >/dev/null || {
+        echo "cargo not found: install Rust from https://rustup.rs and re-run," >&2
+        echo "or build ffind on another machine and use --prebuilt FILE" >&2
+        exit 1
+    }
+    echo "building ffind (release)..."
+    cargo build --release --locked -p ffind
+    built=target/release/ffind
+fi
 as_needed mkdir -p "$bindir"
-as_needed install -m 755 target/release/ffind "$dest"
+as_needed install -m 755 "$built" "$dest"
 echo "installed $dest"
 
 if [[ $setcap -eq 1 ]]; then

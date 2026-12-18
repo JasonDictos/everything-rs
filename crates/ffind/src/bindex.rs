@@ -208,9 +208,48 @@ impl Snapshot {
                 .map(|d| (d, Meta { ino: d, gen: 0, mtime: 0, ctime: 0 }))
                 .collect();
         }
+        // Deleted directories. btrfs gives no signal for them (their inode is simply
+        // gone), and a stale one would keep claiming its old children: a directory that
+        // was moved out before its parent was deleted would then have two parents in the
+        // index. So: a subdirectory that a re-read directory used to list, that nothing
+        // re-read lists now, and whose inode no longer exists, is gone, with whatever is
+        // still listed under it.
+        let listed: HashSet<u32> =
+            delta.dirs.iter().flat_map(|d| d.kids.iter()).filter(|k| k.ftype == ft::DIR && k.ino != NESTED).map(|k| k.ino).collect();
+        let mut gone: Vec<u32> = Vec::new();
+        for od in &delta.dirs {
+            if let Some(d) = self.dir(od.meta.ino) {
+                self.for_kids(d, |ino, t, _| {
+                    if t == ft::DIR && ino != NESTED && !listed.contains(&ino) {
+                        gone.push(ino);
+                    }
+                });
+            }
+        }
+        let mut buf = Buf::new();
+        let mut checked: HashSet<u32> = HashSet::new();
+        while let Some(ino) = gone.pop() {
+            if !checked.insert(ino) || listed.contains(&ino) {
+                continue;
+            }
+            let Some(d) = self.dir(ino) else { continue };
+            if src.sv.inode_exists(btrfs_ino(ino), &mut buf).map_err(|e| format!("tree search failed: {e}"))? {
+                continue;
+            }
+            delta.removed.push(ino);
+            self.for_kids(d, |c, t, _| {
+                if t == ft::DIR && c != NESTED {
+                    gone.push(c);
+                }
+            });
+        }
+        // A removal and a re-read of the same directory can't both be meant.
+        let reread: HashSet<u32> = delta.dirs.iter().map(|d| d.meta.ino).collect();
+        delta.removed.retain(|r| !reread.contains(r));
         rep.dirs_reread = delta.dirs.len();
+        rep.dirs_removed = delta.removed.len();
         rep.elapsed = t.elapsed();
-        if delta.dirs.is_empty() && now == from {
+        if delta.is_empty() && now == from {
             rep.mode = "transaction cursor: nothing changed".into();
             return Ok((rep, None));
         }

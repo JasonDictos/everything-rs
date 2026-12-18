@@ -101,7 +101,17 @@ it, `ffind` still works, using the parallel walk.
 | [`crates/btrfs`](crates/btrfs) | btrfs tree-search reader with a transaction-id cursor |
 | [`crates/ext4scan`](crates/ext4scan), [`crates/zfsscan`](crates/zfsscan) | debugging tools: dump a namespace from raw metadata |
 
-Tests, all compared against `find`:
+[![CI](https://github.com/JasonDictos/ffind-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/JasonDictos/ffind-rs/actions/workflows/ci.yml)
+
+Tests, all compared against `find`, and all run by CI on every push:
+
+- `tests/live.sh <ext4|zfs|btrfs>`: the stress test. On real mounted filesystems
+  (11 ext4, 6 ZFS and 5 btrfs format variants) it applies seeded random churn
+  (`tests/churn.py`: creates, renames, moved subtrees, deletes, hardlinks, names with
+  spaces, newlines, Unicode and glob characters) and compares the whole tree with
+  `find` after every round. It also covers a 20,000-file burst, remounting, a torn
+  change log, forced compaction, a wrapping ext4 journal, and searches running while
+  the tree changes. Needs root. A failure prints the seed that reproduces it.
 
 - `tests/oracle.sh`: the raw ext4 parser on 12 mkfs feature variants (no root needed).
 - `tests/e2e.sh`: 36 query, index, journal and sweep scenarios on ext4 images (no root needed).

@@ -267,6 +267,18 @@ Building it needs the Qt 6 development packages and a C++ compiler (the installe
 them if the build fails). It is written in Rust with [cxx-qt](https://github.com/KDAB/cxx-qt)
 and QML, in `crates/ffind-tray`.
 
+### Testing
+
+```sh
+tests/oracle.sh                  # ext4 parser against find, on images (no root)
+tests/e2e.sh                     # ext4 index, journal and sweep scenarios (no root)
+tests/live.sh ext4               # stress test on mounted filesystems (root):
+tests/live.sh zfs                #   random churn, compared with find every round
+tests/live.sh btrfs
+LIVE_SEED=7 LIVE_ONLY=raidz1 tests/live.sh zfs    # reproduce one variant with a seed
+tests/zfs.sh; tests/btrfs.sh; tests/daemon.sh     # scenario suites (root)
+```
+
 ### Permissions
 
 Reading the block device needs root, or the capability:
