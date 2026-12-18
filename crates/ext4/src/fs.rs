@@ -310,6 +310,9 @@ pub struct Fs {
     file: File,
     pub sb: Superblock,
     pub groups: Vec<GroupDesc>,
+    /// `(first inode-table block, group)` sorted by block: which group a block's inodes
+    /// belong to.
+    pub itables: Vec<(u64, u32)>,
     pub seed: u32,
     pub io: IoStats,
     pub dev_size: u64,
@@ -335,11 +338,60 @@ impl Fs {
             )));
         }
         let seed = sb.csum_seed();
-        let mut fs = Fs { file, sb, groups: Vec::new(), seed, io: IoStats::default(), dev_size };
+        let mut fs = Fs { file, sb, groups: Vec::new(), itables: Vec::new(), seed, io: IoStats::default(), dev_size };
         fs.io.reads.fetch_add(1, Ordering::Relaxed);
         fs.io.bytes.fetch_add(1024, Ordering::Relaxed);
-        fs.groups = fs.read_group_descs()?;
+        fs.reload_groups()?;
         Ok(fs)
+    }
+
+    /// Re-reads every group descriptor. Needed before scanning all groups (their
+    /// "unused inodes" counts and flags change as the filesystem is used).
+    pub fn reload_groups(&mut self) -> Result<()> {
+        self.groups = self.read_group_descs()?;
+        self.itables = self.groups.iter().enumerate().map(|(g, gd)| (gd.inode_table, g as u32)).collect();
+        self.itables.sort_unstable();
+        Ok(())
+    }
+
+    /// Re-reads the superblock, cheaply: the group descriptors are kept (a 15 TB
+    /// filesystem has over 100,000 of them) unless the filesystem was resized. Use
+    /// [`Self::fresh_group`] for a group whose current flags matter.
+    pub fn refresh(&mut self) -> Result<()> {
+        let mut sbuf = vec![0u8; 1024];
+        self.read_at(&mut sbuf, 1024)?;
+        let sb = Superblock::parse(&sbuf)?;
+        let resized = sb.blocks_count != self.sb.blocks_count || sb.inodes_count != self.sb.inodes_count || sb.uuid != self.sb.uuid;
+        self.seed = sb.csum_seed();
+        self.sb = sb;
+        if resized {
+            self.reload_groups()?;
+        }
+        Ok(())
+    }
+
+    /// The block that holds group `g`'s descriptor, and the descriptor's offset in it.
+    fn group_desc_location(&self, g: u32) -> (u64, usize) {
+        let sb = &self.sb;
+        let ds = sb.desc_size as usize;
+        let per_block = (self.block_size() / ds) as u32;
+        let db = g / per_block;
+        let meta_bg = sb.feature_incompat & feat::INCOMPAT_META_BG != 0;
+        let blk = if !meta_bg || db < sb.first_meta_bg {
+            sb.first_data_block as u64 + 1 + db as u64
+        } else {
+            let first_g = db * per_block;
+            sb.group_first_block(first_g) + sb.group_has_super(first_g) as u64
+        };
+        (blk, (g % per_block) as usize * ds)
+    }
+
+    /// Group `g`'s descriptor as it is on disk now.
+    pub fn fresh_group(&self, g: u32) -> Result<GroupDesc> {
+        let (blk, off) = self.group_desc_location(g);
+        let b = self.read_block(blk)?;
+        let ds = self.sb.desc_size as usize;
+        Ok(GroupDesc::parse(&b[off..off + ds], self.sb.feature_incompat & feat::INCOMPAT_64BIT != 0))
     }
 
     pub fn block_size(&self) -> usize {

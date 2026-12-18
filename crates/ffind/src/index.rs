@@ -1061,7 +1061,7 @@ impl Snapshot {
     /// Catches up with the filesystem. Returns the change record to persist (if any).
     pub fn catch_up(
         &self,
-        fs: &Fs,
+        fs: &mut Fs,
         live: bool,
         threads: usize,
         fallback: Fallback,
@@ -1123,6 +1123,8 @@ impl Snapshot {
             rep.mode = format!("sweep ({})", trust.err().unwrap_or("no journal"));
         }
         let cursor = journal.as_ref().and_then(|j| j.head(fs).ok());
+        // The sweep walks every group: it needs their current descriptors.
+        fs.reload_groups()?;
         let (dirs, _) = par::scan_dir_inodes(fs, true, threads)?;
         let mut seen = HashSet::with_capacity(dirs.len());
         let mut reread = Vec::new();

@@ -214,9 +214,7 @@ fn read_inode_blocks_inner(
     let ipb = bs / isz;
     let ipg = sb.inodes_per_group as usize;
     let it_blocks = (ipg * isz).div_ceil(bs) as u64;
-    let mut table: Vec<(u64, usize)> =
-        fs.groups.iter().enumerate().map(|(g, gd)| (gd.inode_table, g)).collect();
-    table.sort_unstable();
+    let table = &fs.itables;
     let uc = uninit_capable(sb);
     // Keep only inode-table blocks: a journal transaction also logs bitmaps, extent and
     // directory blocks, which say nothing about which inodes changed.
@@ -228,7 +226,7 @@ fn read_inode_blocks_inner(
         }
         let (start, g) = table[i - 1];
         if blk < start + it_blocks {
-            want.push((blk, start, g));
+            want.push((blk, start, g as usize));
         }
     }
     want.sort_unstable();
@@ -236,7 +234,9 @@ fn read_inode_blocks_inner(
     let mut bitmaps: HashMap<usize, Option<Vec<u8>>> = HashMap::new();
     for &(_, _, g) in &want {
         if let std::collections::hash_map::Entry::Vacant(e) = bitmaps.entry(g) {
-            let gd = fs.groups[g];
+            // Read from disk, not from the descriptors loaded at open: a group's
+            // "no inodes in use" flag clears the first time an inode is created in it.
+            let gd = fs.fresh_group(g as u32)?;
             e.insert(if uc && gd.flags & bgflags::INODE_UNINIT != 0 {
                 None
             } else {

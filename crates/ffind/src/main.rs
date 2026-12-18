@@ -499,7 +499,11 @@ impl Dbs {
     fn build(&self, m: &Mount, src: &mut Source) -> Result<(Snapshot, Report), String> {
         let fb = Dbs::fallback(m, src.root_obj());
         match src {
-            Source::Ext4(fs) => Snapshot::build(fs, self.threads, &fb).map_err(|e| e.to_string()),
+            Source::Ext4(fs) => {
+                // A full scan walks every group: use their current descriptors.
+                fs.refresh().and_then(|_| fs.reload_groups()).map_err(|e| e.to_string())?;
+                Snapshot::build(fs, self.threads, &fb).map_err(|e| e.to_string())
+            }
             Source::Zfs(s) => Snapshot::build_zfs(s, self.threads, &fb),
             Source::Btrfs(s) => Snapshot::build_btrfs(s, self.threads),
             Source::Closed => Err("the filesystem is not open".into()),
@@ -518,9 +522,9 @@ impl Dbs {
         let fb = Dbs::fallback(m, l.src.root_obj());
         let outcome: Result<(Report, Option<index::Delta>), String> = match &mut l.src {
             Source::Ext4(fs) => {
-                // The superblock and group descriptors are read at open: take fresh ones.
-                let dev = mounts::device_path(m);
-                *fs = ext4::Fs::open(&dev).map_err(|e| format!("cannot read {}: {e}", dev.display()))?;
+                // The superblock was read at open: take a fresh one. (Group descriptors
+                // are re-read only where needed: big filesystems have 100,000+.)
+                fs.refresh().map_err(|e| format!("cannot read {}: {e}", mounts::device_path(m).display()))?;
                 l.snap.catch_up(fs, self.live, self.threads, &fb).map_err(|e| format!("catch-up failed: {e}"))
             }
             Source::Zfs(src) => {
@@ -798,10 +802,14 @@ fn run(src: &Src, cx: &Ctx) {
                         IScope::Children(p) => (p.clone(), false),
                         IScope::Subtree(p) => (p.clone(), true),
                     };
-                    cx.notes.lock().unwrap().push(format!(
-                        "{e}\n  -> walked {} instead. For the instant index run as root, or:\n     sudo setcap cap_dac_read_search+ep \"$(command -v ffind)\"",
-                        root.display()
-                    ));
+                    // Through the daemon this only happens for a filesystem mounted since
+                    // its last poll (it is indexed by the next one): no advice needed.
+                    if !PRELOADED.load(std::sync::atomic::Ordering::Relaxed) {
+                        cx.notes.lock().unwrap().push(format!(
+                            "{e}\n  -> walked {} instead. For the instant index run as root, or:\n     sudo setcap cap_dac_read_search+ep \"$(command -v ffind)\"",
+                            root.display()
+                        ));
+                    }
                     return run(&Src::Walk { root, rec }, cx);
                 }
             };
