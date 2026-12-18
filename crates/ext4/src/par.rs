@@ -324,6 +324,10 @@ pub struct DirRead {
     pub nlen: Vec<u8>,
     pub noff: Vec<u32>,
     pub names: Vec<u8>,
+    /// Where in its directory each entry was read from: the logical block number
+    /// (0 for inline directories). A caller that learns which blocks of a directory
+    /// changed can replace exactly the entries tagged with them.
+    pub tag: Vec<u32>,
     /// Input indices of dirs that could not be read reliably (caller should use getdents).
     pub bad: Vec<usize>,
     pub stats: DirReadStats,
@@ -335,12 +339,14 @@ impl DirRead {
         &self.names[o..o + self.nlen[e] as usize]
     }
     /// Builds a `DirRead` from already-listed children (e.g. from getdents).
-    pub fn from_lists(lists: &[Vec<(u32, u8, Vec<u8>)>]) -> DirRead {
+    /// Builds a `DirRead` from `(inode, type, tag, name)` lists, one per directory.
+    pub fn from_lists(lists: &[Vec<(u32, u8, u32, Vec<u8>)>]) -> DirRead {
         let mut d = DirRead { start: vec![0], ..Default::default() };
         for l in lists {
-            for (ino, ft, name) in l {
+            for (ino, ft, tag, name) in l {
                 d.ino.push(*ino);
                 d.ftype.push(*ft);
+                d.tag.push(*tag);
                 d.nlen.push(name.len().min(255) as u8);
                 d.noff.push(d.names.len() as u32);
                 d.names.extend_from_slice(&name[..name.len().min(255)]);
@@ -358,6 +364,7 @@ struct RawEnt {
     ftype: u8,
     nlen: u8,
     off: u32,
+    tag: u32,
 }
 
 #[derive(Default)]
@@ -369,13 +376,13 @@ struct Part {
 }
 
 impl Part {
-    fn push(&mut self, dir: u32, e: dir::RawEntry) {
+    fn push(&mut self, dir: u32, e: dir::RawEntry, tag: u32) {
         if e.name == b"." || e.name == b".." {
             return;
         }
         let off = self.names.len() as u32;
         self.names.extend_from_slice(e.name);
-        self.ents.push(RawEnt { dir, ino: e.ino, ftype: e.file_type, nlen: e.name.len() as u8, off });
+        self.ents.push(RawEnt { dir, ino: e.ino, ftype: e.file_type, nlen: e.name.len() as u8, off, tag });
     }
 }
 
@@ -405,9 +412,74 @@ fn parse_block(
         return Err(());
     }
     for (ino, ft, rg) in tmp {
-        part.push(di, dir::RawEntry { ino, file_type: ft, name: &block[rg] });
+        part.push(di, dir::RawEntry { ino, file_type: ft, name: &block[rg] }, lblk);
     }
     Ok(cs)
+}
+
+/// The entries found in some blocks of one directory.
+pub struct DirBlocks {
+    /// Every logical block the directory has now, sorted.
+    pub mapped: Vec<u32>,
+    /// The logical blocks that were read.
+    pub read: Vec<u32>,
+    /// `(inode, type, logical block, name)` for each entry in the blocks read.
+    pub entries: Vec<(u32, u8, u32, Vec<u8>)>,
+}
+
+/// Reads only the blocks of directory `d` whose physical block number is in `wanted`
+/// (the blocks a journal transaction logged, say). A directory with thousands of blocks
+/// that gained one file costs one block read this way.
+///
+/// Returns `None` when the directory can't be handled block by block (inline data, an
+/// unreadable block map, or a block that fails its checksum twice): read it whole.
+pub fn read_dir_blocks(fs: &Fs, d: &DirInode, verify: bool, wanted: &std::collections::HashSet<u64>) -> Result<Option<DirBlocks>> {
+    if d.inode.flags & iflags::INLINE_DATA != 0 {
+        return Ok(None);
+    }
+    let seed = (verify && fs.sb.has_csum()).then(|| inode::inode_seed(fs.seed, d.inode.ino, d.inode.generation));
+    let mut runs: Vec<Run> = Vec::new();
+    let mut ms = MapStats::default();
+    let r = if d.inode.flags & iflags::EXTENTS != 0 {
+        extent::map_extents(fs, &d.inode.i_block, seed, &mut runs, &mut ms)
+    } else {
+        extent::map_blockmap(fs, &d.inode.i_block, d.inode.size, &mut runs, &mut ms)
+    };
+    if r.is_err() {
+        return Ok(None);
+    }
+    let mut out = DirBlocks { mapped: Vec::new(), read: Vec::new(), entries: Vec::new() };
+    let one = [d.clone()];
+    for run in &runs {
+        for k in 0..run.len {
+            let (lblk, pblk) = (run.lblk + k, run.pblk + k as u64);
+            out.mapped.push(lblk);
+            if !wanted.contains(&pblk) {
+                continue;
+            }
+            let mut part = Part::default();
+            let mut ok = false;
+            // A block caught mid-update fails its checksum: read it once more.
+            for _ in 0..2 {
+                let block = fs.read_block(pblk)?;
+                part = Part::default();
+                if parse_block(&mut part, &block, &one[0], 0, lblk, seed).is_ok() {
+                    ok = true;
+                    break;
+                }
+            }
+            if !ok {
+                return Ok(None);
+            }
+            out.read.push(lblk);
+            for e in &part.ents {
+                let name = part.names[e.off as usize..e.off as usize + e.nlen as usize].to_vec();
+                out.entries.push((e.ino, e.ftype, e.tag, name));
+            }
+        }
+    }
+    out.mapped.sort_unstable();
+    Ok(Some(out))
 }
 
 /// Reads the entries of `dirs` (excluding `.` and `..`).
@@ -427,9 +499,9 @@ pub fn read_dirs(fs: &Fs, dirs: &[DirInode], verify: bool, threads: usize) -> Re
     for (i, d) in dirs.iter().enumerate() {
         let di = i as u32;
         if d.inode.flags & iflags::INLINE_DATA != 0 {
-            let mut ok = dir::parse_entries(&d.inode.i_block[4..], |e| inline_part.push(di, e)).is_ok();
+            let mut ok = dir::parse_entries(&d.inode.i_block[4..], |e| inline_part.push(di, e, 0)).is_ok();
             if let Some(x) = &d.inline {
-                ok &= dir::parse_entries(x, |e| inline_part.push(di, e)).is_ok();
+                ok &= dir::parse_entries(x, |e| inline_part.push(di, e, 0)).is_ok();
             }
             if !ok {
                 inline_part.bad.push(di);
@@ -564,6 +636,7 @@ pub fn read_dirs(fs: &Fs, dirs: &[DirInode], verify: bool, threads: usize) -> Re
         nlen: vec![0; total],
         noff: vec![0; total],
         names: Vec::new(),
+        tag: vec![0; total],
         bad: Vec::new(),
         stats: st,
     };
@@ -575,6 +648,7 @@ pub fn read_dirs(fs: &Fs, dirs: &[DirInode], verify: bool, threads: usize) -> Re
             let at = pos[e.dir as usize] as usize;
             pos[e.dir as usize] += 1;
             out.ino[at] = e.ino;
+            out.tag[at] = e.tag;
             out.ftype[at] = e.ftype;
             out.nlen[at] = e.nlen;
             src[at] = (pi as u32, e.off);

@@ -39,7 +39,7 @@ fn main() {
         let ino = next_ino;
         next_ino += 1;
         let name = if r.as_os_str() == "/" { "rootfs".into() } else { r.file_name().unwrap().as_bytes().to_vec() };
-        root_kids.push(Kid { ino, ftype: ft::DIR, name: name.into() });
+        root_kids.push(Kid { ino, ftype: ft::DIR, tag: 0, name: name.into() });
         stack.push((r.clone(), ino));
     }
     dirs.push((meta(ROOT_INO), root_kids));
@@ -59,7 +59,7 @@ fn main() {
                 }
                 let n = e.file_name();
                 if n.len() <= 255 {
-                    kids.push(Kid { ino: cino, ftype: t, name: n.as_bytes().into() });
+                    kids.push(Kid { ino: cino, ftype: t, tag: 0, name: n.as_bytes().into() });
                 }
             }
         }
@@ -134,7 +134,7 @@ fn main() {
             let r = base.dirs()[i];
             let kids = base
                 .children(i)
-                .map(|e| Kid { ino: base.ino()[e], ftype: base.ftype()[e], name: base.name(e).into() })
+                .map(|e| Kid { ino: base.ino()[e], ftype: base.ftype()[e], tag: 0, name: base.name(e).into() })
                 .collect();
             d.dirs.push(OvDir { meta: Meta { ino: r.ino, gen: 0, mtime: round, ctime: 0 }, kids });
         }

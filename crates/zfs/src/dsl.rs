@@ -67,3 +67,41 @@ impl Dataset {
         Ok(Dataset { name: name.into(), obj: ds_obj, guid, os, root, birth: ds_bp.birth(), prev_snap_txg: le64(b, 16), deadlist_obj: le64(b, 64) })
     }
 }
+
+/// When a file or directory object was created (nanoseconds since the epoch), from its
+/// ZPL attributes.
+///
+/// ZFS reuses object numbers, so "the same number as before" doesn't mean "the same
+/// file": the creation time tells them apart. Only the standard attribute layouts are
+/// understood (as in GRUB's reader); anything else gives `None`.
+pub fn object_crtime(pool: &Pool, os: &Objset, obj: u64) -> Result<Option<u64>> {
+    const SA: u8 = 44;
+    const ZNODE: u8 = 17;
+    let dn = os.object(pool, obj)?;
+    let b = dn.bonus();
+    let at = match dn.bonus_type() {
+        // System attributes: a small header, then the fixed-size attributes in the
+        // order ZPL registers them (mode, size, gen, uid, gid, parent, flags, atime,
+        // mtime, ctime, crtime, ...).
+        SA if b.len() >= 8 && crate::le32(b, 0) == 0x002F_505A => {
+            let info = crate::le16(b, 4);
+            let layout = info & 0x3ff;
+            if !(2..=3).contains(&layout) {
+                return Ok(None);
+            }
+            (((info >> 10) & 0x3f) as usize) * 8 + 104
+        }
+        // Pre-SA pools: znode_phys_t, with crtime after atime, mtime and ctime.
+        ZNODE => 48,
+        _ => return Ok(None),
+    };
+    if b.len() < at + 8 {
+        return Ok(None);
+    }
+    if b.len() < at + 16 {
+        return Ok(None);
+    }
+    let (secs, nanos) = (le64(b, at), le64(b, at + 8));
+    // A value that isn't a believable time means the layout wasn't what we assumed.
+    Ok(((946_684_800..=4_102_444_800).contains(&secs) && nanos < 1_000_000_000).then_some(secs * 1_000_000_000 + nanos))
+}

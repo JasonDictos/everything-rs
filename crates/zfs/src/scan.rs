@@ -121,6 +121,8 @@ pub struct DirList {
     pub nlen: Vec<u8>,
     pub noff: Vec<u32>,
     pub names: Vec<u8>,
+    /// The ZAP block each entry was read from.
+    pub blk: Vec<u32>,
     /// Input indices that failed their checksums (changed since our uberblock).
     pub stale: Vec<usize>,
     /// Input indices this reader can't decode (the caller should list them another way).
@@ -150,10 +152,11 @@ pub fn read_dirs(pool: &Pool, dirs: &[DirObj], threads: usize) -> DirList {
             let mut counts = Vec::with_capacity(items.len());
             for (k, d) in items.iter().enumerate() {
                 let (e0, n0) = (l.obj.len(), l.names.len());
-                let res = zap::entries(pool, &d.dn, |name, v| {
+                let res = zap::entries(pool, &d.dn, |name, v, blk| {
                     if name.len() > 255 {
                         return;
                     }
+                    l.blk.push(blk as u32);
                     l.obj.push(v & ((1 << 48) - 1));
                     l.dtype.push((v >> 60) as u8);
                     l.nlen.push(name.len() as u8);
@@ -162,6 +165,7 @@ pub fn read_dirs(pool: &Pool, dirs: &[DirObj], threads: usize) -> DirList {
                 });
                 if let Err(e) = res {
                     l.obj.truncate(e0);
+                    l.blk.truncate(e0);
                     l.dtype.truncate(e0);
                     l.nlen.truncate(e0);
                     l.noff.truncate(e0);
@@ -184,6 +188,7 @@ pub fn read_dirs(pool: &Pool, dirs: &[DirObj], threads: usize) -> DirList {
     let mut out = DirList::default();
     out.start.reserve_exact(dirs.len() + 1);
     out.obj.reserve_exact(total);
+    out.blk.reserve_exact(total);
     out.dtype.reserve_exact(total);
     out.nlen.reserve_exact(total);
     out.noff.reserve_exact(total);
@@ -197,6 +202,7 @@ pub fn read_dirs(pool: &Pool, dirs: &[DirObj], threads: usize) -> DirList {
             out.start.push(at);
         }
         out.obj.extend(l.obj);
+        out.blk.extend(l.blk);
         out.dtype.extend(l.dtype);
         out.nlen.extend(l.nlen);
         out.noff.extend(l.noff.iter().map(|o| o + base));

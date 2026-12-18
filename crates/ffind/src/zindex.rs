@@ -8,7 +8,9 @@
 //! renamed, and is re-read. That is exact (no timestamp margins) and costs I/O
 //! proportional to the change, the way the jbd2 cursor does on ext4.
 
-use crate::index::{assemble, new_gen, now_secs, Base, Delta, Fallback, Kid, Kids, Meta, OvDir, Report, Snapshot, State, ROOT_INO};
+use crate::index::{assemble, new_gen, now_secs, Base, Delta, DirPatch, Fallback, Kid, Kids, Meta, OvDir, Report, Snapshot, State, ROOT_INO};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use crate::out::ft;
 use ext4::par::DirRead;
 use std::collections::HashSet;
@@ -134,6 +136,8 @@ impl ZfsSrc {
             nlen: l.nlen,
             noff: l.noff,
             names: l.names,
+            // The tag is the ZAP block the entry lives in.
+            tag: l.blk,
             ..Default::default()
         };
         Ok((dr, l.stale, l.unsupported.into_iter().map(|u| u.0).collect()))
@@ -142,7 +146,7 @@ impl ZfsSrc {
 
 fn kids_of(dr: &DirRead, i: usize) -> Vec<Kid> {
     (dr.start[i] as usize..dr.start[i + 1] as usize)
-        .map(|e| Kid { ino: dr.ino[e], ftype: dr.ftype[e], name: dr.name(e).into() })
+        .map(|e| Kid { ino: dr.ino[e], ftype: dr.ftype[e], tag: dr.tag[e], name: dr.name(e).into() })
         .collect()
 }
 
@@ -247,19 +251,89 @@ impl Snapshot {
             zfs::Error::Stale => Stop::Stale,
             e => Stop::Rebuild(e.to_string()),
         };
-        let ch = scan::changed_dirs(&src.pool, &src.ds.os, from, threads).map_err(hard)?;
+        let mut ch = scan::changed_dirs(&src.pool, &src.ds.os, from, threads).map_err(hard)?;
         if ch.stale_blocks > 0 {
             return Err(Stop::Stale);
         }
         rep.logged_blocks = ch.dnode_blocks;
-        let list = scan::read_dirs(&src.pool, &ch.dirs, threads);
+        let mut delta = Delta { st, ..Default::default() };
+        let changed: HashSet<u64> = ch.dirs.iter().map(|d| d.obj).collect();
+
+        // Entry-level path. A directory's name table (its ZAP object) is a tree of
+        // blocks, each stamped with the txg that wrote it. For a directory the index
+        // already has, read only the blocks written since the cursor and replace the
+        // entries that lived in them. Anything else is read whole below.
+        let mut whole: Vec<scan::DirObj> = Vec::new();
+        let mut cand: Vec<(scan::DirObj, u32)> = Vec::new();
+        for d in std::mem::take(&mut ch.dirs) {
+            match src.ino(d.obj).filter(|&i| self.dir(i).is_some_and(|k| self.tags_known(k))) {
+                Some(i) => cand.push((d, i)),
+                None => whole.push(d),
+            }
+        }
+        enum Piece {
+            Patch(DirPatch, usize),
+            Whole,
+            Stale,
+        }
+        let next = AtomicUsize::new(0);
+        let pieces: Mutex<Vec<(usize, Piece)>> = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..threads.clamp(1, cand.len().max(1)) {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((d, ino)) = cand.get(i) else { break };
+                    let mut now: Vec<Kid> = Vec::new();
+                    let mut fits = true;
+                    let r = zfs::zap::changed_entries(&src.pool, &d.dn, from, |name, v, blk| {
+                        if name.len() > 255 {
+                            return;
+                        }
+                        match (src.ino(v & ((1 << 48) - 1)), u32::try_from(blk)) {
+                            (Some(kid), Ok(tag)) => now.push(Kid { ino: kid, ftype: dt_to_ft((v >> 60) as u8), tag, name: name.into() }),
+                            _ => fits = false,
+                        }
+                    });
+                    let piece = match r {
+                        Ok(c) if fits => {
+                            let blocks: HashSet<u64> = c.blocks.iter().copied().collect();
+                            let gone = |tag: u32| blocks.contains(&(tag as u64)) || c.freed.iter().any(|&(lo, hi)| (tag as u64) >= lo && (tag as u64) < hi);
+                            let meta = Meta { ino: *ino, gen: 0, mtime: d.dn.data_birth() as i64, ctime: 0 };
+                            match self.patch_pieces(meta, gone, now) {
+                                Some(p) => Piece::Patch(p, c.blocks.len()),
+                                None => Piece::Whole,
+                            }
+                        }
+                        Err(zfs::Error::Stale) => Piece::Stale,
+                        // Something this reader can't decode: the whole-directory path
+                        // knows how to fall back to the mount.
+                        _ => Piece::Whole,
+                    };
+                    pieces.lock().unwrap().push((i, piece));
+                });
+            }
+        });
+        let mut pieces = pieces.into_inner().unwrap();
+        pieces.sort_unstable_by_key(|p| std::cmp::Reverse(p.0));
+        for (i, piece) in pieces {
+            match piece {
+                Piece::Stale => return Err(Stop::Stale),
+                Piece::Whole => whole.push(cand.swap_remove(i).0),
+                Piece::Patch(p, n) => {
+                    rep.dirs_patched += 1;
+                    rep.pieces_read += n;
+                    delta.patches.push(p);
+                }
+            }
+        }
+        whole.sort_unstable_by_key(|d| d.obj);
+
+        let list = scan::read_dirs(&src.pool, &whole, threads);
         let (dr, stale, unsupported) = src.convert(list).map_err(Stop::Rebuild)?;
         if !stale.is_empty() {
             return Err(Stop::Stale);
         }
         let unsupported: HashSet<usize> = unsupported.into_iter().collect();
-        let mut delta = Delta { st, ..Default::default() };
-        let changed: HashSet<u64> = ch.dirs.iter().map(|d| d.obj).collect();
         // Known directories whose object is something else now, or was freed.
         for &obj in &ch.not_dirs {
             if let Some(ino) = src.ino(obj) {
@@ -279,7 +353,7 @@ impl Snapshot {
         }
         delta.removed.sort_unstable();
         delta.removed.dedup();
-        for (i, d) in ch.dirs.iter().enumerate() {
+        for (i, d) in whole.iter().enumerate() {
             let ino = src.ino(d.obj).ok_or_else(|| Stop::Rebuild(format!("object number {} does not fit the index", d.obj)))?;
             let meta = Meta { ino, gen: 0, mtime: d.dn.data_birth() as i64, ctime: 0 };
             let kids = if unsupported.contains(&i) {

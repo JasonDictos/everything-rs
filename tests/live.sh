@@ -115,6 +115,40 @@ count() {
 
 churn() { python3 "$ROOT/tests/churn.py" "$MNT" "$1" "$2"; }
 
+# The change feed: `ffind --follow` must report each create, delete and rename, decoded
+# from the filesystem's journal.
+has() { grep -qxF -- "$1" "$WORK/follow.out"; }
+follow_feed() {
+  local f="$MNT/fw"
+  : > "$WORK/follow.out"
+  sudo env FFIND_ZFS_DEVS="$(devlist)" FFIND_CACHE_DIR="$CACHE" "$FF" --sync-wait 30000 --watch 0.5 --follow "$MNT" > "$WORK/follow.out" 2> "$WORK/follow.err" &
+  for _ in $(seq 100); do grep -q following "$WORK/follow.err" 2>/dev/null && break; sleep 0.1; done
+  sleep 1
+  mkdir "$f"; : > "$f/one"; mkdir "$f/d"; : > "$f/d/inner"
+  sleep 2.5
+  mv "$f/one" "$f/two"; mv "$f/d" "$f/e"
+  sleep 2.5
+  rm "$f/two"; : > "$f/three"
+  sleep 2.5
+  rm -rf "$f"
+  sleep 2.5
+  sudo pkill -f "ffind --sync-wait 30000 --watch 0.5 --follow $MNT" 2>/dev/null; wait 2>/dev/null
+  local miss=""
+  for line in "+ $f/" "+ $f/one" "+ $f/d/" "+ $f/d/inner" "- $f/two" "+ $f/three" "- $f/" "- $f/three" "- $f/e/" "- $f/e/inner"; do
+    has "$line" || miss="$miss [$line]"
+  done
+  # A rename is one line where the inode's age can be told (it can't on 128-byte ext
+  # inodes, which have no creation time); otherwise a delete and a create.
+  has "> $f/one -> $f/two" || { has "- $f/one" && has "+ $f/two"; } || miss="$miss [rename one -> two]"
+  has "> $f/d/ -> $f/e/" || { has "- $f/d/" && has "+ $f/e/"; } || miss="$miss [rename d/ -> e/]"
+  [[ -z "$miss" ]] && ok "change feed: creates, renames, deletes and a removed tree ($(wc -l < "$WORK/follow.out") lines)" || { bad "change feed is missing:$miss"; head -30 "$WORK/follow.out"; head -3 "$WORK/follow.err"; }
+  if [[ -z "${NO_RENAME:-}" ]]; then
+    has "> $f/one -> $f/two" && has "> $f/d/ -> $f/e/" && ok "change feed: renames reported as renames" || bad "renames were not recognised: $(grep -E 'one|two|/d/|/e/' "$WORK/follow.out" | tr '\n' ' ')"
+  fi
+  local stray; stray=$(grep -vc -F "$f" "$WORK/follow.out" || true)
+  [[ "$stray" == 0 ]] && ok "change feed: nothing else reported" || bad "change feed has $stray unrelated lines: $(grep -v -F "$f" "$WORK/follow.out" | head -3 | tr '\n' ' ')"
+}
+
 variant() {
   V="$FS $1"; shift
   [[ -n "${LIVE_ONLY:-}" && "$V" != *"$LIVE_ONLY"* ]] && return 0
@@ -146,10 +180,18 @@ variant() {
   count "name with a space"   -name 'with space*' -- 'with space*'
   count "unicode name"        -name '日本語*'       -- '日本語*'
 
+  follow_feed
+
   mkdir -p "$MNT/burst_dir"; (cd "$MNT/burst_dir" && seq -f 'burst_entry_%06g' 1 20000 | xargs touch)
   check "20,000 files created in one directory"
   (cd "$MNT/burst_dir" && seq -f 'burst_entry_%06g' 1 2 20000 | xargs rm); : > "$MNT/burst_dir/one_more"
   check "half of them deleted"
+  # One file added to a 10,000-entry directory must not mean reading all of it again.
+  : > "$MNT/burst_dir/just_one_more"; rm "$MNT/burst_dir/burst_entry_000002"
+  check "one entry added and one removed in the big directory"
+  if [[ -z "${NO_PATCH:-}" ]]; then
+    grep -q -E ' [1-9][0-9]* patched from [1-9]' "$WORK/ff.stats" && ok "that was applied entry by entry" || bad "the big directory was re-read whole: $(sed -n 's/^  catch-up //p' "$WORK/ff.stats" | head -1)"
+  fi
 
   if remount; then
     sudo chown "$USER" "$MNT" 2>/dev/null
@@ -192,15 +234,15 @@ case "$FS" in
   ext4)
     variant "default"                 1
     variant "1k blocks"               1 -b 1024
-    variant "no journal (sweeps)"     1 -O ^has_journal
+    NO_PATCH=1 variant "no journal (sweeps)"     1 -O ^has_journal
     variant "tiny journal (wraps)"    1 -J size=4
     variant "inline data"             1 -O inline_data
     variant "no htree"                1 -O ^dir_index
     variant "no checksums"            1 -O ^metadata_csum
     variant "bigalloc"                1 -O bigalloc -C 16384
-    variant "128-byte inodes"         1 -I 128
+    NO_RENAME=1 variant "128-byte inodes"         1 -I 128
     variant "ext3"                    1 -t ext3
-    variant "ext2"                    1 -t ext2
+    NO_PATCH=1 variant "ext2"                    1 -t ext2
     ;;
   zfs)
     variant "single disk"             1 -o ashift=12

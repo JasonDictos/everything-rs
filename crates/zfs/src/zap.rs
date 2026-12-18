@@ -71,8 +71,48 @@ fn leaf(blk: &[u8], f: &mut dyn FnMut(&[u8], u64)) -> bool {
     true
 }
 
-/// Calls `f(name, value)` for every entry of a ZAP object, in no particular order.
-pub fn entries(pool: &Pool, dn: &Dnode, mut f: impl FnMut(&[u8], u64)) -> Result<()> {
+/// What changed in a ZAP object since a transaction group.
+#[derive(Default)]
+pub struct Changed {
+    /// Blocks rewritten since then. For each of them `f` was called with its current
+    /// entries; an entry known from one of these blocks that wasn't reported is gone.
+    pub blocks: Vec<u64>,
+    /// Block ranges `[lo, hi)` freed since then: every entry known from them is gone.
+    pub freed: Vec<(u64, u64)>,
+}
+
+/// Calls `f(name, value, block)` for the entries in the blocks of a ZAP object that
+/// were written after `min_txg`. Blocks older than that are not read at all: this is
+/// how a big directory that gained one file costs one block, not the whole table.
+pub fn changed_entries(pool: &Pool, dn: &Dnode, min_txg: u64, mut f: impl FnMut(&[u8], u64, u64)) -> Result<Changed> {
+    let mut out = Changed::default();
+    if dn.nlevels() == 0 {
+        return Ok(out);
+    }
+    let (blocks, holes) = dn.changed_blocks(pool, min_txg)?;
+    out.freed = holes;
+    for (id, bp) in &blocks {
+        let b = pool.read_bp(bp)?;
+        out.blocks.push(*id);
+        if b.len() < 128 {
+            return fmt_err("ZAP block too small");
+        }
+        // Block 0 is a whole micro-ZAP or a fat ZAP's header (which holds no entries: if
+        // the object just grew from micro to fat, its entries moved to leaf blocks, all
+        // of them new). Any other block is a leaf or part of the pointer table.
+        if *id == 0 && le64(&b, 0) == ZBT_MICRO {
+            micro(&b, &mut |n, v| f(n, v, 0));
+        } else if *id != 0 {
+            leaf(&b, &mut |n, v| f(n, v, *id));
+        } else if le64(&b, 0) != ZBT_HEADER {
+            return fmt_err(format!("unknown ZAP block type {:#x}", le64(&b, 0)));
+        }
+    }
+    Ok(out)
+}
+
+/// Calls `f(name, value, block)` for every entry of a ZAP object, in no particular order.
+pub fn entries(pool: &Pool, dn: &Dnode, mut f: impl FnMut(&[u8], u64, u64)) -> Result<()> {
     if dn.nlevels() == 0 {
         return Ok(());
     }
@@ -87,14 +127,14 @@ pub fn entries(pool: &Pool, dn: &Dnode, mut f: impl FnMut(&[u8], u64)) -> Result
     }
     match le64(&b0, 0) {
         ZBT_MICRO => {
-            micro(&b0, &mut f);
+            micro(&b0, &mut |n, v| f(n, v, 0));
             Ok(())
         }
         ZBT_HEADER => {
             // Every block after the header is a leaf or part of the pointer table;
             // leaves identify themselves, so the pointer table isn't needed to list all.
-            for (_, bp) in &blocks[1..] {
-                leaf(&pool.read_bp(bp)?, &mut f);
+            for (id, bp) in &blocks[1..] {
+                leaf(&pool.read_bp(bp)?, &mut |n, v| f(n, v, *id));
             }
             Ok(())
         }
@@ -104,7 +144,7 @@ pub fn entries(pool: &Pool, dn: &Dnode, mut f: impl FnMut(&[u8], u64)) -> Result
 
 pub fn lookup(pool: &Pool, dn: &Dnode, name: &str) -> Result<Option<u64>> {
     let mut found = None;
-    entries(pool, dn, |n, v| {
+    entries(pool, dn, |n, v, _| {
         if n == name.as_bytes() {
             found = Some(v);
         }

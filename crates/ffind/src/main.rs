@@ -67,6 +67,11 @@ OPTIONS
       --no-sync        don't force a journal/txg commit first (results may lag ~5 s)
       --sync-wait MS   how long to wait for that commit (default 100)
       --watch SECS     daemon mode: keep every index current, polling the journals
+      --follow         print changes as each poll finds them (root only):
+                       "+ path" created, "- path" deleted, "> old -> new" renamed.
+                       It compares the index before and after each poll, so a file
+                       created and deleted between two polls never appears.
+                       PATH, NAME and -t filter it; --watch SECS sets the interval (1)
   -j, --threads N      worker threads (default: CPUs, max 32)
   -q, --quiet          no notes on stderr
       --image IMG[:MOUNTPOINT]   (testing) search an ext4 image as if mounted there
@@ -125,6 +130,8 @@ struct Cfg {
     sync_wait: Option<Duration>,
     /// Daemon mode: follow every indexed filesystem at this interval.
     watch: Option<Duration>,
+    /// Print changes as they happen.
+    follow: bool,
     out: OutOpts,
 }
 
@@ -173,6 +180,7 @@ fn parse_args(mut args: Vec<String>) -> Result<Cfg, String> {
         image: None,
         sync_wait: Some(Duration::from_millis(100)),
         watch: None,
+        follow: false,
         out: OutOpts { term: b'\n', ..Default::default() },
     };
     let mut pos: Vec<String> = Vec::new();
@@ -211,6 +219,7 @@ fn parse_args(mut args: Vec<String>) -> Result<Cfg, String> {
             "--stats" => cfg.stats = true,
             "--quiet" => cfg.quiet = true,
             "--no-sync" => cfg.sync_wait = None,
+            "--follow" => cfg.follow = true,
             "--watch" => {
                 let secs: f64 = val(&a, &mut args)?.parse().map_err(|_| "bad --watch (seconds)".to_string())?;
                 if !(0.05..=86400.0).contains(&secs) {
@@ -295,7 +304,7 @@ fn parse_args(mut args: Vec<String>) -> Result<Cfg, String> {
     let looks_like_path =
         |a: &str| a.starts_with('/') || a.starts_with("./") || a.starts_with("../") || a == "." || a == "..";
     match pos.len() {
-        0 if cfg.status || cfg.watch.is_some() => {}
+        0 if cfg.status || cfg.watch.is_some() || cfg.follow => {}
         0 if cfg.out.size.is_some() || cfg.out.age.is_some() || cfg.out.types != 0 => {}
         0 => return Err("nothing to search for (see --help)".into()),
         1 => {
@@ -334,6 +343,27 @@ enum Source {
 }
 
 impl Source {
+    /// Whether inode `ino` (an index number) already existed at `since` (nanoseconds
+    /// since the epoch).
+    /// ext4 and ZFS reuse inode numbers, so a name that vanished and a name that
+    /// appeared with the same number are a rename only if the inode is older than the
+    /// window they happened in. `None` if that can't be told.
+    fn existed_before(&self, ino: u32, since: i64) -> Option<bool> {
+        match self {
+            Source::Ext4(fs) => {
+                let d = ext4::par::read_inodes(fs, &[ino], true).ok()?.into_iter().next()?.1?;
+                Some(d.inode.crtime_ns? < since)
+            }
+            Source::Zfs(s) => {
+                // The root directory and number 2 trade places in the index.
+                let obj = if ino == index::ROOT_INO { s.ds.root } else if ino as u64 == s.ds.root { index::ROOT_INO as u64 } else { ino as u64 };
+                Some((zfs::dsl::object_crtime(&s.pool, &s.ds.os, obj).ok()?? as i64) < since)
+            }
+            // btrfs never reuses an inode number.
+            Source::Btrfs(_) | Source::Closed => Some(true),
+        }
+    }
+
     /// ZFS: the root directory's object number (it trades places with 2 in the index).
     fn root_obj(&self) -> Option<u64> {
         match self {
@@ -356,6 +386,12 @@ struct Loaded {
     /// subvolume, and mountinfo's root there is a path in the top-level volume).
     view_root: Option<u32>,
     src: Source,
+    /// When the last catch-up of this database started (nanoseconds since the epoch).
+    seen_at: i64,
+}
+
+fn now_ns() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
 }
 
 enum Persist {
@@ -371,6 +407,54 @@ enum Saved {
     Appended(u64, usize),
     /// The base file was replaced (and its log started afresh).
     Base,
+}
+
+/// Turns the entries a catch-up added and removed into events with full paths. A
+/// removal and an addition of the same, older inode are reported as one rename.
+fn events_of(m: &Mount, l: &Loaded, added: Vec<index::EntryChange>, removed: Vec<(index::EntryChange, Option<Vec<u8>>)>, since: i64) -> Vec<Event> {
+    // A mount of a subdirectory shows other paths than the index's: leave it out.
+    if m.is_partial() {
+        return Vec::new();
+    }
+    let full = |dir: &[u8], name: &[u8]| -> Vec<u8> {
+        let mut p = m.point.as_os_str().as_bytes().to_vec();
+        for part in [dir, name] {
+            if !part.is_empty() {
+                if p.last() != Some(&b'/') {
+                    p.push(b'/');
+                }
+                p.extend_from_slice(part);
+            }
+        }
+        p
+    };
+    let mut gone: Vec<Option<(index::EntryChange, Vec<u8>)>> = removed.into_iter().filter_map(|(c, dir)| dir.map(|d| Some((full(&d, &c.name), c))).map(|x| x.map(|(p, c)| (c, p)))).collect();
+    let mut by_ino: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (i, g) in gone.iter().enumerate() {
+        if let Some((c, _)) = g {
+            by_ino.entry(c.ino).or_default().push(i);
+        }
+    }
+    let mut out = Vec::new();
+    for a in added {
+        let Some(dir) = l.snap.internal_path(a.dir) else { continue };
+        let to = full(&dir, &a.name);
+        // Same inode gone from one name and present under another: a rename, if the
+        // inode is older than this window (its number wasn't just reused).
+        let from = by_ino.get_mut(&a.ino).and_then(|list| {
+            let k = list.iter().position(|&i| gone[i].as_ref().is_some_and(|(c, _)| c.ftype == a.ftype))?;
+            if a.ino <= 2 || l.src.existed_before(a.ino, since) != Some(true) {
+                return None;
+            }
+            gone[list.swap_remove(k)].take()
+        });
+        match from {
+            Some((_, from)) => out.push(Event::Renamed { from, to, ftype: a.ftype }),
+            None => out.push(Event::Created { path: to, ftype: a.ftype }),
+        }
+    }
+    out.extend(gone.into_iter().flatten().map(|(c, path)| Event::Deleted { path, ftype: c.ftype }));
+    out
 }
 
 /// Lists a directory through the mount (getdents), for directories the raw readers
@@ -391,6 +475,9 @@ fn list_via_mount(m: &Mount, ino: impl Fn(u64) -> u32 + Sync) -> impl Fn(&[u8]) 
                 .map(|e| Kid {
                     ino: ino(e.ino()),
                     ftype: e.file_type().map(ft::from_std).unwrap_or(ft::UNKNOWN),
+                    // Read through the mount: no position is known, so such a
+                    // directory is always re-read whole.
+                    tag: index::TAG_UNKNOWN,
                     name: e.file_name().as_bytes().into(),
                 })
                 .collect(),
@@ -416,6 +503,15 @@ struct Dbs {
     deadline: Instant,
     /// Never persist (daemon workers: the daemon's own loop does that).
     readonly: bool,
+    /// `--follow`: collect the individual entry changes each catch-up applies.
+    events: Option<Mutex<Vec<Event>>>,
+}
+
+/// One change to the namespace, decoded from a filesystem's journal.
+enum Event {
+    Created { path: Vec<u8>, ftype: u8 },
+    Deleted { path: Vec<u8>, ftype: u8 },
+    Renamed { from: Vec<u8>, to: Vec<u8>, ftype: u8 },
 }
 
 fn cache_dir() -> PathBuf {
@@ -514,6 +610,15 @@ impl Dbs {
     /// cursor (the jbd2 journal, ZFS transaction groups, btrfs transaction ids), and
     /// queues the change for [`Self::persist`]. Rebuilds if the cursor can't be followed.
     fn catch_up(&self, m: &Mount, l: &mut Loaded) -> Result<(), String> {
+        // Recorded as of the start: something created while this runs may or may not
+        // be seen by it, so only what predates the start is known to be in the index.
+        let started = now_ns();
+        let r = self.catch_up_inner(m, l);
+        l.seen_at = started;
+        r
+    }
+
+    fn catch_up_inner(&self, m: &Mount, l: &mut Loaded) -> Result<(), String> {
         // The filesystem must have committed everything up to "now": wait (briefly) for the nudge.
         l.nudge = self.nudges.get(&m.dev).map(|n| n.wait(self.deadline));
         if matches!(l.src, Source::Closed) {
@@ -559,13 +664,29 @@ impl Dbs {
             Ok((report, delta)) => {
                 l.report = report;
                 if let Some(d) = delta {
+                    // For `--follow`: what this change adds and removes, with the paths
+                    // of removed entries resolved while the index still has them.
+                    let before = self.events.as_ref().map(|_| {
+                        let ch = l.snap.entry_changes(&d);
+                        let removed: Vec<(index::EntryChange, Option<Vec<u8>>)> =
+                            ch.removed.into_iter().map(|c| (l.snap.internal_path(c.dir), c)).map(|(p, c)| (c, p)).collect();
+                        // An inode the index knew was there when we last looked. File
+                        // timestamps come from a coarser clock than ours: allow for that.
+                        (ch.added, removed, l.seen_at - 10_000_000)
+                    });
                     if self.readonly {
                         // A query worker never writes: skip building the log record.
                         l.snap.apply(d);
+                        if let (Some(sink), Some((added, removed, since))) = (&self.events, before) {
+                            sink.lock().unwrap().extend(events_of(m, l, added, removed, since));
+                        }
                         return Ok(());
                     }
                     let bytes = l.snap.encode_delta(&d);
                     l.snap.apply(d);
+                    if let (Some(sink), Some((added, removed, since))) = (&self.events, before) {
+                        sink.lock().unwrap().extend(events_of(m, l, added, removed, since));
+                    }
                     l.persist = match std::mem::replace(&mut l.persist, Persist::Nothing) {
                         Persist::Nothing => Persist::Append(vec![bytes]),
                         Persist::Append(mut v) => {
@@ -601,7 +722,7 @@ impl Dbs {
         let open = t.elapsed();
         match snap {
             Some(snap) => {
-                let mut l = Loaded { snap, files, report: Report::default(), open, nudge: None, persist: Persist::Nothing, lock, view_root, src };
+                let mut l = Loaded { snap, files, report: Report::default(), open, nudge: None, persist: Persist::Nothing, lock, view_root, src, seen_at: now_ns() };
                 self.catch_up(m, &mut l)?;
                 Ok(l)
             }
@@ -612,7 +733,7 @@ impl Dbs {
                 }
                 let (snap, mut report) = self.build(m, &mut src)?;
                 report.mode = "full build (no database yet)".into();
-                Ok(Loaded { snap, files, report, open, nudge, persist: Persist::Base, lock, view_root, src })
+                Ok(Loaded { snap, files, report, open, nudge, persist: Persist::Base, lock, view_root, src, seen_at: now_ns() })
             }
         }
     }
@@ -878,7 +999,7 @@ fn run(src: &Src, cx: &Ctx) {
                     Some(None) => "timed out (results may lag up to one commit interval)".into(),
                 };
                 eprintln!(
-                    "[{}] db open {:.2} ms (base {:.0} MiB mmap'd, log {} records / {} KiB, overlay {} dirs)\n  nudge: {}\n  catch-up {:.1} ms: {} | {} txns, {} logged blocks, {} dirs re-read, {} removed, {} via getdents\n  search {:.1} ms over {} dirs / {} entries",
+                    "[{}] db open {:.2} ms (base {:.0} MiB mmap'd, log {} records / {} KiB, overlay {} dirs)\n  nudge: {}\n  catch-up {:.1} ms: {} | {} txns, {} logged blocks, {} dirs re-read, {} removed, {} via getdents, {} patched from {} pieces\n  search {:.1} ms over {} dirs / {} entries",
                     m.point.display(),
                     ms(loaded.open),
                     loaded.snap.base.mapped_bytes() as f64 / 1048576.0,
@@ -893,6 +1014,8 @@ fn run(src: &Src, cx: &Ctx) {
                     r.dirs_reread,
                     r.dirs_removed,
                     r.fallback_dirs,
+                    r.dirs_patched,
+                    r.pieces_read,
                     ms(tq.elapsed()),
                     snap.dir_count(),
                     snap.entry_count()
@@ -1040,6 +1163,138 @@ fn status(cfg: &Cfg, mounts: &[Mount]) -> u8 {
     0
 }
 
+/// `--follow`: prints creations, deletions and renames, one line each, by comparing the
+/// index before and after each poll (the same per-entry catch-up the index uses). A
+/// file created and deleted between two polls is never seen:
+///
+/// ```text
+/// + /home/me/new-file
+/// - /home/me/old-file
+/// > /home/me/draft.txt -> /home/me/final.txt
+/// ```
+///
+/// A path limits it to that directory tree, and a name pattern or `-t` to matching
+/// entries. Nothing is written to the databases.
+fn follow(cfg: &Cfg) -> u8 {
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("ffind: --follow reads the filesystems' journals directly: run it as root");
+        return 2;
+    }
+    let every = cfg.watch.unwrap_or(Duration::from_secs(1));
+    let pat = Pattern::new(cfg.pattern.as_deref(), cfg.icase, cfg.exact);
+    let scope = cfg.path.as_ref().map(|p| p.as_os_str().as_bytes().to_vec());
+    let wanted = |path: &[u8], t: u8| -> bool {
+        if let Some(s) = &scope {
+            let inside = path.len() > s.len() && path.starts_with(s) && (s.ends_with(b"/") || path[s.len()] == b'/');
+            if !inside {
+                return false;
+            }
+        }
+        let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+        cfg.out.type_ok(t) && pat.match_name(name) && (!pat.needs_path() || pat.match_path(path))
+    };
+    type Key = (u32, u32, String);
+    let mut state: HashMap<Key, (Mount, Loaded)> = HashMap::new();
+    let mut failed: HashSet<PathBuf> = HashSet::new();
+    let mut first = true;
+    loop {
+        let t0 = Instant::now();
+        let mounts = mounts::read();
+        // Everything indexed, whatever PATH is: a rename can cross in or out of it.
+        let all = Cfg { path: None, ..parse_args(vec!["-q".into(), "-t".into(), "f".into()]).expect("default arguments") };
+        let (srcs, _) = plan(&all, &mounts);
+        let dbs = Dbs {
+            cells: Mutex::new(HashMap::new()),
+            cache_dir: cache_dir_for(cfg),
+            threads: cfg.threads,
+            rebuild: false,
+            live: true,
+            // Without a nudge, changes show up when the filesystem next commits by
+            // itself (seconds on ext4 and ZFS, possibly minutes on btrfs).
+            nudges: if cfg.sync_wait.is_some() { start_nudges(&srcs) } else { HashMap::new() },
+            deadline: t0 + cfg.sync_wait.unwrap_or_default(),
+            readonly: true,
+            events: Some(Mutex::new(Vec::new())),
+        };
+        let mut jobs: Vec<(Key, Mount, Option<Loaded>)> = Vec::new();
+        for src in &srcs {
+            if let Src::Index { m, .. } = src {
+                let key = m.fs_id();
+                let old = state.remove(&key).map(|e| e.1);
+                jobs.push((key, m.clone(), old));
+            }
+        }
+        state.clear();
+        let done: Vec<(Key, Mount, Result<Loaded, String>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = jobs
+                .into_iter()
+                .map(|(key, m, old)| {
+                    let dbs = &dbs;
+                    s.spawn(move || {
+                        let r = match old {
+                            Some(mut l) => dbs.catch_up(&m, &mut l).map(|_| l),
+                            None => dbs.load(&m),
+                        };
+                        let r = r.map(|mut l| {
+                            if matches!(l.src, Source::Btrfs(_)) {
+                                l.src = Source::Closed;
+                            }
+                            l
+                        });
+                        (key, m, r)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (key, m, r) in done {
+            match r {
+                Ok(l) => {
+                    failed.remove(&m.point);
+                    state.insert(key, (m, l));
+                }
+                Err(e) => {
+                    if failed.insert(m.point.clone()) && !cfg.quiet {
+                        eprintln!("ffind: {}: {e}", m.point.display());
+                    }
+                }
+            }
+        }
+        let events = dbs.events.as_ref().map(|e| std::mem::take(&mut *e.lock().unwrap())).unwrap_or_default();
+        if first {
+            // The first pass only brings the indexes up to now.
+            if !cfg.quiet {
+                eprintln!("ffind: following {} filesystems (Ctrl-C to stop)", state.len());
+            }
+            first = false;
+        } else {
+            use std::io::Write;
+            let stdout = std::io::stdout();
+            let mut w = stdout.lock();
+            let slash = |t: u8| if t == ft::DIR { "/" } else { "" };
+            let mut ok = true;
+            for e in &events {
+                let line: Option<Vec<u8>> = match e {
+                    Event::Created { path, ftype } if wanted(path, *ftype) => Some([b"+ ", &path[..], slash(*ftype).as_bytes()].concat()),
+                    Event::Deleted { path, ftype } if wanted(path, *ftype) => Some([b"- ", &path[..], slash(*ftype).as_bytes()].concat()),
+                    Event::Renamed { from, to, ftype } if wanted(from, *ftype) || wanted(to, *ftype) => {
+                        Some([b"> ", &from[..], slash(*ftype).as_bytes(), b" -> ", &to[..], slash(*ftype).as_bytes()].concat())
+                    }
+                    _ => None,
+                };
+                if let Some(mut line) = line {
+                    line.push(cfg.out.term);
+                    ok &= w.write_all(&line).is_ok();
+                }
+            }
+            if !ok || w.flush().is_err() {
+                return 0; // the reader went away
+            }
+        }
+        std::thread::sleep(every.saturating_sub(t0.elapsed()));
+    }
+}
+
 /// The daemon. It keeps every indexed filesystem's database loaded, and current by
 /// following its cursor (the jbd2 journal on ext4, transaction groups on ZFS,
 /// transaction ids on btrfs) at a fixed interval, never forcing a commit itself.
@@ -1088,6 +1343,7 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
             nudges: HashMap::new(),
             deadline: Instant::now(),
             readonly: false,
+            events: None,
         };
         let mut jobs: Vec<(Key, Mount, Option<Loaded>)> = Vec::new();
         for src in &srcs {
@@ -1218,7 +1474,7 @@ fn main() -> ExitCode {
         }
     };
     // Without root we can't read the indexes ourselves: ask the daemon, if one is running.
-    let local_only = cfg.image.is_some() || cfg.watch.is_some() || cfg.rebuild || cfg.no_index;
+    let local_only = cfg.image.is_some() || cfg.watch.is_some() || cfg.rebuild || cfg.no_index || cfg.follow;
     if !local_only && unsafe { libc::geteuid() } != 0 && std::env::var_os("FFIND_NO_DAEMON").is_none() {
         if let Some(code) = daemon::client(&daemon::socket_path(), &args) {
             return ExitCode::from(code);
@@ -1287,6 +1543,7 @@ fn serve_one(req: daemon::Request, state: HashMap<(u32, u32, String), (Mount, Lo
         nudges: if wait.is_some() { start_nudges(&srcs) } else { HashMap::new() },
         deadline: t0 + wait.unwrap_or_default(),
         readonly: true,
+        events: None,
     };
     let fresh: Vec<((u32, u32, String), Loaded)> = std::thread::scope(|s| {
         let handles: Vec<_> = state
@@ -1339,7 +1596,7 @@ fn serve_one(req: daemon::Request, state: HashMap<(u32, u32, String), (Mount, Lo
             return 2;
         }
     };
-    if cfg.image.is_some() || cfg.status || cfg.watch.is_some() || cfg.rebuild || cfg.no_index {
+    if cfg.image.is_some() || cfg.status || cfg.watch.is_some() || cfg.rebuild || cfg.no_index || cfg.follow {
         eprintln!("ffind: that option is not available through the daemon");
         return 2;
     }
@@ -1387,6 +1644,9 @@ fn search(mut cfg: Cfg, t0: Instant, pre: Option<(Vec<Mount>, Dbs)>) -> u8 {
     if cfg.status {
         return status(&cfg, &mounts);
     }
+    if cfg.follow {
+        return follow(&cfg);
+    }
     if let Some(every) = cfg.watch {
         return watch(&cfg, every);
     }
@@ -1406,6 +1666,7 @@ fn search(mut cfg: Cfg, t0: Instant, pre: Option<(Vec<Mount>, Dbs)>) -> u8 {
         nudges,
         deadline: t0 + cfg.sync_wait.unwrap_or_default(),
         readonly: false,
+        events: None,
     });
     let (sink, writer) = out::start(cfg.out.clone());
     let cx = Ctx {

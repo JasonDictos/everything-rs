@@ -49,7 +49,16 @@ rm ~/zz_daemon_fresh_$$;    [[ "$("$FF" -c zz_daemon_fresh_$$ 2>/dev/null)" == 0
 
 "$FF" '*' 2>/dev/null | head -3 >/dev/null; [[ ${PIPESTATUS[0]} -le 1 ]] && ok "closed pipe ends cleanly" || bad "closed pipe: exit ${PIPESTATUS[0]}"
 "$FF" --status | head -2 | grep -q "^daemon: serving" && ok "--status through the daemon" || bad "--status"
-"$FF" --image /etc/passwd x >/dev/null 2>&1; "$FF" --rebuild -c x >/dev/null 2>&1; ok "local-only options don't reach the daemon"
+# Root-only options run locally as the user (no daemon, no devices): the daemon's
+# databases must be untouched.
+# (The directory is root-only: the glob has to expand as root.)
+dbstate() { sudo sh -c 'stat -c "%n %Y %s" /var/cache/ffind/*.db'; }
+before=$(dbstate)
+"$FF" --rebuild -c x >/dev/null 2>&1 || true
+after=$(dbstate)
+if [[ -z "$before" ]]; then bad "no daemon databases to check"
+elif [[ "$before" == "$after" ]]; then ok "--rebuild by a user leaves the daemon's databases alone"
+else bad "a user's --rebuild rewrote the daemon's databases"; fi
 
 "$FF" -l '*' >/dev/null 2>&1 & p=$!; sleep 0.2; kill -INT $p 2>/dev/null; wait $p 2>/dev/null; sleep 0.6
 n=$(pgrep -u "$(id -u)" -f "ffind --watch 0.5 --quiet" | wc -l)

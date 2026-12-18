@@ -58,6 +58,9 @@ pub struct Entry<'a> {
     pub ftype: u8,
     /// The entry is the root of another subvolume or snapshot (its own inode space).
     pub subvolume: bool,
+    /// The entry's index number in its directory. Numbers only grow: a new entry always
+    /// gets one above every earlier entry's, and a deleted one's is never reused.
+    pub index: u64,
 }
 
 /// A directory inode's change markers. `version` is bumped on every change to the
@@ -65,6 +68,9 @@ pub struct Entry<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirState {
     pub ino: u64,
+    /// The directory's size: btrfs keeps it at twice the total length of the names in
+    /// it, which makes it a checksum of sorts for a listing.
+    pub size: u64,
     pub version: u64,
     pub ctime_ns: i64,
     pub mtime_ns: i64,
@@ -76,6 +82,7 @@ pub struct OwnedEntry {
     pub ino: u64,
     pub ftype: u8,
     pub subvolume: bool,
+    pub index: u64,
 }
 
 /// Decodes a directory-index item.
@@ -88,7 +95,7 @@ fn entry<'a>(it: &Item<'a>) -> Option<Entry<'a>> {
     if d.len() < 30 + name_len {
         return None;
     }
-    Some(Entry { name: &d[30..30 + name_len], ino: le64(d, 0), ftype: d[29], subvolume: d[8] == ROOT_ITEM })
+    Some(Entry { name: &d[30..30 + name_len], ino: le64(d, 0), ftype: d[29], subvolume: d[8] == ROOT_ITEM, index: it.offset })
 }
 
 pub struct Subvolume {
@@ -215,8 +222,27 @@ impl Subvolume {
         self.read_dir_range(ino, 0, u64::MAX, buf, f).map(|_| ())
     }
 
+    /// Calls `f` for the entries of directory `ino` that live in tree leaves written in
+    /// transaction `min_transid` or later, in index order. That is every entry added
+    /// since then, plus the unchanged neighbours that share a leaf with a change.
+    /// Deleted entries are simply absent.
+    pub fn changed_entries(&self, ino: u64, min_transid: u64, buf: &mut Buf, mut f: impl FnMut(Entry)) -> io::Result<()> {
+        let mut r = Range { min: (ino, DIR_INDEX, 0), max: (ino, DIR_INDEX, u64::MAX), min_transid };
+        loop {
+            let (n, last) = self.search(&r, buf, |it| {
+                if let Some(e) = entry(&it) {
+                    f(e);
+                }
+            })?;
+            match last {
+                Some((_, _, off)) if n > 0 && off < u64::MAX => r.min.2 = off + 1,
+                _ => return Ok(()),
+            }
+        }
+    }
+
     /// The first directory-index number at or after `from` in directory `ino`.
-    fn index_at_or_after(&self, ino: u64, from: u64, buf: &mut Buf) -> io::Result<Option<u64>> {
+    pub fn index_at_or_after(&self, ino: u64, from: u64, buf: &mut Buf) -> io::Result<Option<u64>> {
         let r = Range { min: (ino, DIR_INDEX, from), max: (ino, DIR_INDEX, u64::MAX), min_transid: 0 };
         Ok(self.search_n(&r, 1, buf, |_| {})?.1.map(|k| k.2))
     }
@@ -224,7 +250,7 @@ impl Subvolume {
     /// Reads a whole directory into memory. A huge directory (a browser cache with
     /// 100k+ entries) is split into index ranges that are read on `threads` threads.
     pub fn read_dir_owned(&self, ino: u64, threads: usize, buf: &mut Buf) -> io::Result<Vec<OwnedEntry>> {
-        let own = |e: Entry| OwnedEntry { name: e.name.to_vec(), ino: e.ino, ftype: e.ftype, subvolume: e.subvolume };
+        let own = |e: Entry| OwnedEntry { name: e.name.to_vec(), ino: e.ino, ftype: e.ftype, subvolume: e.subvolume, index: e.index };
         let mut out = Vec::new();
         // One call first: nearly every directory fits in it.
         let r = Range { min: (ino, DIR_INDEX, 0), max: (ino, DIR_INDEX, u64::MAX), min_transid: 0 };
@@ -292,7 +318,7 @@ impl Subvolume {
                 let d = it.data;
                 if it.kind == INODE_ITEM && d.len() >= 148 && le64(d, 8) >= min_transid && le32(d, 52) & S_IFMT == S_IFDIR {
                     let ns = |o: usize| (le64(d, o) as i64).wrapping_mul(1_000_000_000).wrapping_add(le32(d, o + 8) as i64);
-                    out.push(DirState { ino: it.objectid, version: le64(d, 72), ctime_ns: ns(124), mtime_ns: ns(136) });
+                    out.push(DirState { ino: it.objectid, size: le64(d, 16), version: le64(d, 72), ctime_ns: ns(124), mtime_ns: ns(136) });
                 }
             })?;
             let Some((obj, _, _)) = last else { return Ok(out) };

@@ -34,6 +34,8 @@ pub struct Inode {
     pub ctime_ns: u32,
     pub mtime_ns: u32,
     pub crtime: Option<i64>,
+    /// Creation time in nanoseconds since the epoch (`None` on 128-byte inodes).
+    pub crtime_ns: Option<i64>,
     pub dtime: u32,
     pub generation: u32,
     pub extra_isize: u16,
@@ -128,6 +130,8 @@ pub fn parse(raw: &[u8], ino: u32, fs_seed: u32, verify: bool) -> Inode {
         ctime_ns: if has(0x88) { le32(raw, 0x84) >> 2 } else { 0 },
         mtime_ns: if has(0x8C) { le32(raw, 0x88) >> 2 } else { 0 },
         crtime: has(0x98).then(|| ts(raw, 0x90, Some(0x94))),
+        // The extra word holds the nanoseconds in its upper 30 bits.
+        crtime_ns: has(0x98).then(|| ts(raw, 0x90, Some(0x94)) * 1_000_000_000 + (crate::bytes::le32(raw, 0x94) >> 2) as i64),
         dtime: le32(raw, 0x14),
         generation,
         extra_isize,

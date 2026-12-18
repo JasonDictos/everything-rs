@@ -38,8 +38,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const NONE: u32 = u32::MAX;
 pub const ROOT_INO: u32 = 2;
-const BASE_MAGIC: &[u8; 8] = b"FEVRDB02";
-const LOG_MAGIC: &[u8; 8] = b"FEVRLOG3";
+const BASE_MAGIC: &[u8; 8] = b"FEVRDB03";
+const LOG_MAGIC: &[u8; 8] = b"FEVRLOG4";
 const PAGE: usize = 4096;
 
 // ---- records -----------------------------------------------------------------------
@@ -148,6 +148,11 @@ pub struct Kid {
     pub ino: u32,
     pub ftype: u8,
     pub name: Box<[u8]>,
+    /// Where in the directory this entry lives: the directory block on ext4, the ZAP
+    /// block on ZFS, the entry's index number on btrfs. When the filesystem's journal
+    /// says which blocks or index ranges of a directory changed, only the entries
+    /// tagged with those are replaced.
+    pub tag: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -197,6 +202,7 @@ impl Delta {
             b.extend_from_slice(&(d.kids.len() as u32).to_le_bytes());
             for k in &d.kids {
                 b.extend_from_slice(&k.ino.to_le_bytes());
+                b.extend_from_slice(&k.tag.to_le_bytes());
                 b.push(k.ftype);
                 b.push(k.name.len() as u8);
                 b.extend_from_slice(&k.name);
@@ -217,6 +223,7 @@ impl Delta {
             b.extend_from_slice(&(p.added.len() as u32).to_le_bytes());
             for k in &p.added {
                 b.extend_from_slice(&k.ino.to_le_bytes());
+                b.extend_from_slice(&k.tag.to_le_bytes());
                 b.push(k.ftype);
                 b.push(k.name.len() as u8);
                 b.extend_from_slice(&k.name);
@@ -247,9 +254,10 @@ impl Delta {
             let mut kids = Vec::with_capacity(nk.min(1 << 20));
             for _ in 0..nk {
                 let ino = u32_(&mut p)?;
+                let tag = u32_(&mut p)?;
                 let h = take(&mut p, 2)?;
                 let (ftype, nl) = (h[0], h[1] as usize);
-                kids.push(Kid { ino, ftype, name: take(&mut p, nl)?.into() });
+                kids.push(Kid { ino, ftype, tag, name: take(&mut p, nl)?.into() });
             }
             dirs.push(OvDir { meta, kids });
         }
@@ -267,9 +275,10 @@ impl Delta {
             let mut added = Vec::with_capacity(na.min(1 << 20));
             for _ in 0..na {
                 let ino = u32_(&mut p)?;
+                let tag = u32_(&mut p)?;
                 let h = take(&mut p, 2)?;
                 let (ftype, nl) = (h[0], h[1] as usize);
-                added.push(Kid { ino, ftype, name: take(&mut p, nl)?.into() });
+                added.push(Kid { ino, ftype, tag, name: take(&mut p, nl)?.into() });
             }
             patches.push(DirPatch { meta, removed: gone, added });
         }
@@ -288,11 +297,13 @@ pub struct Arrays {
     pub nlen: Vec<u8>,
     pub noff: Vec<u32>,
     pub names: Vec<u8>,
+    /// Per entry: see [`Kid::tag`].
+    pub tag: Vec<u32>,
 }
 
 enum Store {
     Owned(Arrays),
-    Mapped { map: memmap2::Mmap, sec: [(usize, usize); 6] },
+    Mapped { map: memmap2::Mmap, sec: [(usize, usize); 7] },
 }
 
 pub struct Base {
@@ -328,6 +339,7 @@ impl Base {
     accessor!(nlen, u8, 3);
     accessor!(ftype, u8, 4);
     accessor!(names, u8, 5);
+    accessor!(tag, u32, 6);
 
     pub fn owned(a: Arrays, uuid: [u8; 16], gen: u64, st: State) -> Base {
         Base { store: Store::Owned(a), uuid, gen, st }
@@ -361,15 +373,16 @@ impl Base {
         let tmp = path.with_extension("db.tmp");
         let f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
         let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
-        let sections: [&[u8]; 6] = [
+        let sections: [&[u8]; 7] = [
             as_bytes(&a.dirs),
             as_bytes(&a.ino),
             as_bytes(&a.noff),
             &a.nlen,
             &a.ftype,
             &a.names,
+            as_bytes(&a.tag),
         ];
-        let counts = [a.dirs.len(), a.ino.len(), a.noff.len(), a.nlen.len(), a.ftype.len(), a.names.len()];
+        let counts = [a.dirs.len(), a.ino.len(), a.noff.len(), a.nlen.len(), a.ftype.len(), a.names.len(), a.tag.len()];
         let mut hdr = vec![0u8; PAGE];
         hdr[0..8].copy_from_slice(BASE_MAGIC);
         hdr[8..24].copy_from_slice(&uuid);
@@ -412,9 +425,9 @@ impl Base {
         let uuid: [u8; 16] = map[8..24].try_into().unwrap();
         let gen = u64::from_le_bytes(map[24..32].try_into().unwrap());
         let st = State::decode(&map[64..128]);
-        let sizes = [std::mem::size_of::<DirRec>(), 4, 4, 1, 1, 1];
-        let mut sec = [(0usize, 0usize); 6];
-        for i in 0..6 {
+        let sizes = [std::mem::size_of::<DirRec>(), 4, 4, 1, 1, 1, 4];
+        let mut sec = [(0usize, 0usize); 7];
+        for i in 0..7 {
             let at = 128 + i * 16;
             let off = u64::from_le_bytes(map[at..at + 8].try_into().unwrap()) as usize;
             let n = u64::from_le_bytes(map[at + 8..at + 16].try_into().unwrap()) as usize;
@@ -424,7 +437,7 @@ impl Base {
             }
             sec[i] = (off, n);
         }
-        if sec[1].1 != sec[2].1 || sec[1].1 != sec[3].1 || sec[1].1 != sec[4].1 {
+        if sec[1].1 != sec[2].1 || sec[1].1 != sec[3].1 || sec[1].1 != sec[4].1 || sec[1].1 != sec[6].1 {
             return Err(bad("entry arrays differ in length"));
         }
         let _ = map.advise(memmap2::Advice::WillNeed);
@@ -524,22 +537,22 @@ pub enum Kids<'a> {
     Empty,
 }
 
-fn for_each_kid(k: &Kids, f: &mut dyn FnMut(u32, u8, &[u8])) {
+fn for_each_kid(k: &Kids, f: &mut dyn FnMut(u32, u8, &[u8], u32)) {
     match *k {
         Kids::Base(b, d) => {
-            let (ino, t) = (b.ino(), b.ftype());
+            let (ino, t, tag) = (b.ino(), b.ftype(), b.tag());
             for e in b.children(d) {
-                f(ino[e], t[e], b.name(e));
+                f(ino[e], t[e], b.name(e), tag[e]);
             }
         }
         Kids::Ov(v) => {
             for k in v {
-                f(k.ino, k.ftype, &k.name);
+                f(k.ino, k.ftype, &k.name, k.tag);
             }
         }
         Kids::Read(dr, i) => {
             for e in dr.start[i] as usize..dr.start[i + 1] as usize {
-                f(dr.ino[e], dr.ftype[e], dr.name(e));
+                f(dr.ino[e], dr.ftype[e], dr.name(e), dr.tag[e]);
             }
         }
         Kids::Empty => {}
@@ -559,7 +572,7 @@ pub fn assemble(mut items: Vec<(Meta, Kids)>) -> Arrays {
         reach[r] = true;
     }
     while let Some(i) = stack.pop() {
-        for_each_kid(&items[i].1, &mut |ino, t, _| {
+        for_each_kid(&items[i].1, &mut |ino, t, _, _| {
             if t == ft::DIR || t == ft::UNKNOWN {
                 if let Some(j) = find(ino) {
                     if !reach[j] {
@@ -573,7 +586,7 @@ pub fn assemble(mut items: Vec<(Meta, Kids)>) -> Arrays {
     let (mut total, mut name_bytes) = (0usize, 0usize);
     for (i, it) in items.iter().enumerate() {
         if reach[i] {
-            for_each_kid(&it.1, &mut |_, _, nm| {
+            for_each_kid(&it.1, &mut |_, _, nm, _| {
                 total += 1;
                 name_bytes += nm.len();
             });
@@ -584,14 +597,16 @@ pub fn assemble(mut items: Vec<(Meta, Kids)>) -> Arrays {
     a.ftype.reserve_exact(total);
     a.nlen.reserve_exact(total);
     a.noff.reserve_exact(total);
+    a.tag.reserve_exact(total);
     a.names.reserve_exact(name_bytes);
     for (i, it) in items.iter().enumerate() {
         if !reach[i] {
             continue;
         }
         let first = a.ino.len() as u32;
-        for_each_kid(&it.1, &mut |ino, t, nm| {
+        for_each_kid(&it.1, &mut |ino, t, nm, tag| {
             a.ino.push(ino);
+            a.tag.push(tag);
             a.ftype.push(t);
             a.nlen.push(nm.len() as u8);
             a.noff.push(a.names.len() as u32);
@@ -654,8 +669,32 @@ pub struct Report {
     pub dirs_reread: usize,
     pub dirs_removed: usize,
     pub fallback_dirs: usize,
+    /// Directories updated entry by entry, from only the blocks (or index ranges) of
+    /// them that changed, and how many such pieces were read.
+    pub dirs_patched: usize,
+    pub pieces_read: usize,
     pub elapsed: Duration,
 }
+
+/// One directory entry that appeared or disappeared.
+#[derive(Clone, Debug)]
+pub struct EntryChange {
+    /// The directory it is (or was) listed in.
+    pub dir: u32,
+    pub name: Box<[u8]>,
+    pub ino: u32,
+    pub ftype: u8,
+}
+
+#[derive(Default, Debug)]
+pub struct EntryChanges {
+    pub added: Vec<EntryChange>,
+    pub removed: Vec<EntryChange>,
+}
+
+/// Tag of an entry whose position in its directory isn't known (it was listed through
+/// the mount). A directory with such entries is always re-read whole.
+pub const TAG_UNKNOWN: u32 = u32::MAX;
 
 /// Lists a directory through the mounted filesystem (getdents), by internal path.
 pub type Fallback<'a> = &'a (dyn Fn(&[u8]) -> Option<Vec<Kid>> + Sync);
@@ -715,12 +754,13 @@ impl Snapshot {
 
     /// The directory `p` describes, rebuilt from what the index holds now.
     fn patched(&self, p: DirPatch) -> OvDir {
-        let gone: HashSet<&[u8]> = p.removed.iter().map(|n| &**n).collect();
+        // An added name replaces any entry of that name, so a patch can never leave two.
+        let gone: HashSet<&[u8]> = p.removed.iter().map(|n| &**n).chain(p.added.iter().map(|k| &*k.name)).collect();
         let mut kids = Vec::new();
         if let Some(d) = self.dir(p.meta.ino) {
-            self.for_kids(d, |ino, ftype, name| {
+            self.for_kids_tagged(d, |ino, ftype, name, tag| {
                 if !gone.contains(name) {
-                    kids.push(Kid { ino, ftype, name: name.into() });
+                    kids.push(Kid { ino, ftype, tag, name: name.into() });
                 }
             });
         }
@@ -735,11 +775,11 @@ impl Snapshot {
             return None;
         }
         let d = self.dir(od.meta.ino)?;
-        let new: HashMap<&[u8], (u32, u8)> = od.kids.iter().map(|k| (&*k.name, (k.ino, k.ftype))).collect();
+        let new: HashMap<&[u8], (u32, u8, u32)> = od.kids.iter().map(|k| (&*k.name, (k.ino, k.ftype, k.tag))).collect();
         let mut removed: Vec<Box<[u8]>> = Vec::new();
         let mut kept: HashSet<&[u8]> = HashSet::new();
-        self.for_kids(d, |ino, ftype, name| {
-            if new.get(name) == Some(&(ino, ftype)) {
+        self.for_kids_tagged(d, |ino, ftype, name, tag| {
+            if new.get(name) == Some(&(ino, ftype, tag)) {
                 kept.insert(name);
             } else {
                 removed.push(name.into());
@@ -762,8 +802,8 @@ impl Snapshot {
             // Already in the overlay (a big directory that keeps changing): edit it in
             // place instead of rebuilding the whole listing.
             if let Some(od) = self.ov.dirs.get_mut(&p.meta.ino) {
-                if !p.removed.is_empty() {
-                    let gone: HashSet<&[u8]> = p.removed.iter().map(|n| &**n).collect();
+                if !p.removed.is_empty() || !p.added.is_empty() {
+                    let gone: HashSet<&[u8]> = p.removed.iter().map(|n| &**n).chain(p.added.iter().map(|k| &*k.name)).collect();
                     od.kids.retain(|k| !gone.contains(&*k.name));
                 }
                 od.kids.extend(p.added);
@@ -883,6 +923,25 @@ impl Snapshot {
                 if let Some(od) = self.ov.dirs.get(&o) {
                     for k in &od.kids {
                         f(k.ino, k.ftype, &k.name);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Like [`Self::for_kids`], with each entry's tag (see [`Kid::tag`]).
+    pub fn for_kids_tagged<'s>(&'s self, d: D, mut f: impl FnMut(u32, u8, &'s [u8], u32)) {
+        match d {
+            D::B(i) => {
+                let (ino, t, tag) = (self.base.ino(), self.base.ftype(), self.base.tag());
+                for e in self.base.children(i) {
+                    f(ino[e], t[e], self.base.name(e), tag.get(e).copied().unwrap_or(0));
+                }
+            }
+            D::O(o) => {
+                if let Some(od) = self.ov.dirs.get(&o) {
+                    for k in &od.kids {
+                        f(k.ino, k.ftype, &k.name, k.tag);
                     }
                 }
             }
@@ -1113,7 +1172,10 @@ impl Snapshot {
                         }
                     }
                     let st = State::capture(fs, Some(end), started);
-                    let delta = self.read_changes(fs, reread, removed, st, threads, fallback, &mut rep)?;
+                    // The journal names every block these transactions wrote. A changed
+                    // directory is updated from just those of its blocks.
+                    let logged: HashSet<u64> = blocks.iter().copied().collect();
+                    let delta = self.read_changes(fs, reread, removed, st, threads, fallback, Some(&logged), &mut rep)?;
                     rep.elapsed = t.elapsed();
                     return Ok((rep, Some(delta)));
                 }
@@ -1142,7 +1204,7 @@ impl Snapshot {
         }
         removed.extend(self.ov.dirs.keys().filter(|i| !seen.contains(i)));
         let st = State::capture(fs, cursor, started);
-        let delta = self.read_changes(fs, reread, removed, st, threads, fallback, &mut rep)?;
+        let delta = self.read_changes(fs, reread, removed, st, threads, fallback, None, &mut rep)?;
         rep.elapsed = t.elapsed();
         Ok((rep, Some(delta)))
     }
@@ -1156,11 +1218,65 @@ impl Snapshot {
         st: State,
         threads: usize,
         fallback: Fallback,
+        logged: Option<&HashSet<u64>>,
         rep: &mut Report,
     ) -> ext4::Result<Delta> {
         let mut delta = Delta { st, removed, dirs: Vec::new(), patches: Vec::new() };
         rep.dirs_removed = delta.removed.len();
         let mut known: HashSet<u32> = reread.iter().map(|d| d.inode.ino).collect();
+        if let Some(logged) = logged {
+            // Entry-level path: for a directory the index already has, read only the
+            // blocks of it that the journal logged, and replace the entries that lived
+            // in those blocks. Whatever can't be done that way is re-read whole below.
+            let next = AtomicUsize::new(0);
+            type Done = (usize, ext4::Result<Option<(DirPatch, usize)>>);
+            let done: std::sync::Mutex<Vec<Done>> = std::sync::Mutex::new(Vec::new());
+            std::thread::scope(|s| {
+                for _ in 0..threads.clamp(1, reread.len().max(1)) {
+                    s.spawn(|| loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(d) = reread.get(i) else { break };
+                        let r = (|| -> ext4::Result<Option<(DirPatch, usize)>> {
+                            let Some(known_dir) = self.dir(d.inode.ino) else { return Ok(None) };
+                            if !self.tags_known(known_dir) {
+                                return Ok(None);
+                            }
+                            let Some(b) = par::read_dir_blocks(fs, d, true, logged)? else { return Ok(None) };
+                            let read: HashSet<u32> = b.read.iter().copied().collect();
+                            let now: Vec<Kid> = b.entries.into_iter().map(|(ino, ftype, tag, name)| Kid { ino, ftype, tag, name: name.into() }).collect();
+                            // An entry is replaced if its block was read, or no longer exists.
+                            let gone = |tag: u32| read.contains(&tag) || b.mapped.binary_search(&tag).is_err();
+                            Ok(self.patch_pieces(Meta::of(d), gone, now).map(|p| (p, read.len())))
+                        })();
+                        done.lock().unwrap().push((i, r));
+                    });
+                }
+            });
+            let mut whole = vec![true; reread.len()];
+            let mut fresh: Vec<u32> = Vec::new();
+            for (i, r) in done.into_inner().unwrap() {
+                if let Some((p, pieces)) = r? {
+                    for k in &p.added {
+                        if (k.ftype == ft::DIR || k.ftype == ft::UNKNOWN) && self.dir(k.ino).is_none() && known.insert(k.ino) {
+                            fresh.push(k.ino);
+                        }
+                    }
+                    rep.dirs_patched += 1;
+                    rep.pieces_read += pieces;
+                    delta.patches.push(p);
+                    whole[i] = false;
+                }
+            }
+            let mut i = 0;
+            reread.retain(|_| {
+                i += 1;
+                whole[i - 1]
+            });
+            // New subdirectories named by those blocks: read them whole.
+            if !fresh.is_empty() {
+                reread.extend(par::read_inodes(fs, &fresh, true)?.into_iter().filter_map(|(_, d)| d.filter(|d| d.inode.is_dir())));
+            }
+        }
         while !reread.is_empty() {
             let dr = par::read_dirs(fs, &reread, true, threads)?;
             let bad: HashSet<usize> = dr.bad.iter().copied().collect();
@@ -1178,7 +1294,7 @@ impl Snapshot {
                     }
                 } else {
                     (dr.start[i] as usize..dr.start[i + 1] as usize)
-                        .map(|e| Kid { ino: dr.ino[e], ftype: dr.ftype[e], name: dr.name(e).into() })
+                        .map(|e| Kid { ino: dr.ino[e], ftype: dr.ftype[e], tag: dr.tag[e], name: dr.name(e).into() })
                         .collect()
                 };
                 for k in &kids {
@@ -1199,10 +1315,98 @@ impl Snapshot {
         Ok(delta)
     }
 
+    /// True if every entry of directory `d` knows where in the directory it lives.
+    pub fn tags_known(&self, d: D) -> bool {
+        let mut ok = true;
+        self.for_kids_tagged(d, |_, _, _, tag| ok &= tag != TAG_UNKNOWN);
+        ok
+    }
+
+    /// The entry-level change to a directory, given the current contents (`now`) of the
+    /// pieces of it that changed. `replaced(tag)` says whether an entry with that tag
+    /// lived in one of those pieces: such an entry is gone unless `now` still has it.
+    pub fn patch_pieces(&self, meta: Meta, replaced: impl Fn(u32) -> bool, now: Vec<Kid>) -> Option<DirPatch> {
+        let d = self.dir(meta.ino)?;
+        let new: HashMap<&[u8], (u32, u8, u32)> = now.iter().map(|k| (&*k.name, (k.ino, k.ftype, k.tag))).collect();
+        let mut removed: Vec<Box<[u8]>> = Vec::new();
+        let mut kept: HashSet<&[u8]> = HashSet::new();
+        self.for_kids_tagged(d, |ino, ftype, name, tag| {
+            if new.get(name) == Some(&(ino, ftype, tag)) {
+                kept.insert(name);
+            } else if replaced(tag) {
+                removed.push(name.into());
+            }
+        });
+        let added: Vec<Kid> = now.iter().filter(|k| !kept.contains(&*k.name)).cloned().collect();
+        Some(DirPatch { meta, removed, added })
+    }
+
+    /// The individual entries a change adds and removes, relative to the current state.
+    /// Call it *before* applying the change. An entry that only moved inside its
+    /// directory (same name, inode and type) is not a change.
+    pub fn entry_changes(&self, d: &Delta) -> EntryChanges {
+        let mut out = EntryChanges::default();
+        let mut one = |dir: u32, gone: Option<&HashSet<&[u8]>>, new: &[Kid]| {
+            // What the directory has now, for the names involved.
+            let names: HashSet<&[u8]> = new.iter().map(|k| &*k.name).collect();
+            let mut old: HashMap<&[u8], (u32, u8)> = HashMap::new();
+            if let Some(known) = self.dir(dir) {
+                self.for_kids(known, |ino, t, name| {
+                    // A full listing replaces everything; a patch only the names it mentions.
+                    if gone.is_none_or(|g| g.contains(name)) || names.contains(name) {
+                        old.insert(name, (ino, t));
+                    }
+                });
+            }
+            for k in new {
+                if old.get(&*k.name) != Some(&(k.ino, k.ftype)) {
+                    out.added.push(EntryChange { dir, name: k.name.clone(), ino: k.ino, ftype: k.ftype });
+                }
+            }
+            let now: HashMap<&[u8], (u32, u8)> = new.iter().map(|k| (&*k.name, (k.ino, k.ftype))).collect();
+            for (name, (ino, t)) in old {
+                if now.get(name) != Some(&(ino, t)) {
+                    out.removed.push(EntryChange { dir, name: name.into(), ino, ftype: t });
+                }
+            }
+        };
+        for od in &d.dirs {
+            one(od.meta.ino, None, &od.kids);
+        }
+        for p in &d.patches {
+            let gone: HashSet<&[u8]> = p.removed.iter().map(|n| &**n).collect();
+            one(p.meta.ino, Some(&gone), &p.added);
+        }
+        // A directory that went away took its contents with it (unless it only moved:
+        // then it shows up as an addition somewhere else). List what the index still
+        // has under it, so `rm -r` reports every file, not just the top directory.
+        let moved: HashSet<u32> = out.added.iter().filter(|c| c.ftype == ft::DIR).map(|c| c.ino).collect();
+        let reread: HashSet<u32> = d.dirs.iter().map(|o| o.meta.ino).chain(d.patches.iter().map(|p| p.meta.ino)).collect();
+        let mut queue: Vec<u32> = out.removed.iter().filter(|c| c.ftype == ft::DIR && !moved.contains(&c.ino)).map(|c| c.ino).collect();
+        let mut seen: HashSet<u32> = HashSet::new();
+        while let Some(dir) = queue.pop() {
+            // Capped: a huge tree deleted at once shouldn't stall the feed.
+            if out.removed.len() > 200_000 || reread.contains(&dir) || !seen.insert(dir) {
+                continue;
+            }
+            let Some(known) = self.dir(dir) else { continue };
+            self.for_kids(known, |ino, t, name| {
+                if t == ft::DIR {
+                    if moved.contains(&ino) {
+                        return;
+                    }
+                    queue.push(ino);
+                }
+                out.removed.push(EntryChange { dir, name: name.into(), ino, ftype: t });
+            });
+        }
+        out
+    }
+
     /// Serializes a change for the log. Call it *before* applying the change: big
     /// directories that changed a little are stored as differences from the current state.
     pub fn encode_delta(&self, d: &Delta) -> Vec<u8> {
-        let mut out = Delta { st: d.st, removed: d.removed.clone(), dirs: Vec::new(), patches: Vec::new() };
+        let mut out = Delta { st: d.st, removed: d.removed.clone(), dirs: Vec::new(), patches: d.patches.clone() };
         for od in &d.dirs {
             match self.diff(od) {
                 Some(p) => out.patches.push(p),

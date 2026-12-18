@@ -109,12 +109,16 @@ JSRC="$WORK/src_journal"; rm -rf "$JSRC"; cp -a "$CSRC" "$JSRC"
 debugfs -w -f "$WORK/j.cmds" "$IMG" >/dev/null 2>&1
 for i in $(seq 2 3 600); do rm "$JSRC/big/file_with_a_reasonably_long_name_$i.txt"; done
 mkdir "$JSRC/jdir"; : > "$JSRC/jdir/from_journal.txt"
-blocks=$(for p in / big jdir jdir/from_journal.txt; do imap_blk "$p"; done | sort -un | paste -sd,)
+# The kernel journals every metadata block a transaction modifies: the inode-table
+# blocks, and the directory blocks themselves. ffind reads only those directory blocks.
+dir_blks() { debugfs -R "blocks $1" "$IMG" 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$'; }
+blocks=$({ for p in / big jdir jdir/from_journal.txt; do imap_blk "$p"; done; for d in / big jdir; do dir_blks "$d"; done; } | sort -un | paste -sd,)
 rm -f "$WORK/jdata"; for b in ${blocks//,/ }; do dd if="$IMG" bs=4096 skip="$b" count=1 status=none >> "$WORK/jdata"; done
 printf 'jo\njw -b %s %s\njc\n' "$blocks" "$WORK/jdata" > "$WORK/jw.cmds"
 debugfs -w -f "$WORK/jw.cmds" "$IMG" >/dev/null 2>&1
 st="$(stats | grep 'catch-up' || true)"
 [[ "$st" == *": journal |"* && "$st" == *"1 txns"* ]] && ok "journal transaction applied:${st#*ms:}" || bad "journal path: $st"
+[[ "$st" =~ \ [1-9][0-9]*\ patched\ from\ [1-9] ]] && ok "existing directories updated block by block" || bad "expected directories to be patched: $st"
 listing > "$WORK/l4"; expect "$JSRC" > "$WORK/e4"; same "after journal catch-up: listing equals find" "$WORK/l4" "$WORK/e4"
 m="$(mode)"; [[ "$m" == *"no new transactions"* ]] && ok "cursor advanced past the transaction" || bad "cursor did not advance: $m"
 

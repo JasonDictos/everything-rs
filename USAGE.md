@@ -136,9 +136,9 @@ ffind /mnt/nfs -r '*.iso'           # a path on any filesystem is walked
 
 | Filesystem | First run | Later runs |
 |---|---|---|
-| ext2/3/4 | Reads all inode tables (bitmap-guided) and directory blocks in parallel straight from the block device, then saves an on-disk database | Opens the database with `mmap` (under 2 ms), follows the jbd2 journal from the saved cursor, and re-reads only the directories whose inodes were logged since |
-| ZFS (as root) | Finds the pool's disks by their labels, takes the newest uberblock, and reads the dataset's object table and every directory (ZAP object) in parallel from the disks | Walks the object table from the newest uberblock, skipping every block not born after the saved transaction group, and re-reads only the directories that changed |
-| btrfs (as root) | Reads every directory of the mounted subvolume through the kernel's tree-search ioctl, breadth-first and in parallel | Asks the same ioctl for tree nodes written since the saved transaction id, and re-reads the directories whose inode changed |
+| ext2/3/4 | Reads all inode tables (bitmap-guided) and directory blocks in parallel straight from the block device, then saves an on-disk database | Opens the database with `mmap` (under 2 ms), follows the jbd2 journal from the saved cursor, and re-parses only the directory blocks the journal logged |
+| ZFS (as root) | Finds the pool's disks by their labels, takes the newest uberblock, and reads the dataset's object table and every directory (ZAP object) in parallel from the disks | Walks the object table from the newest uberblock, skipping every block not born after the saved transaction group, and reads only the directory blocks born since |
+| btrfs (as root) | Reads every directory of the mounted subvolume through the kernel's tree-search ioctl, breadth-first and in parallel | Asks the same ioctl for tree leaves written since the saved transaction id, and updates only the entries in them |
 | Everything else (XFS, NFS, ...), or no permission to read the disks | Parallel `getdents` walk with work stealing; never crosses mounts or follows symlinks | Same |
 
 **No daemon needed.** Each run keeps the database current by itself:
@@ -186,6 +186,14 @@ ffind /mnt/nfs -r '*.iso'           # a path on any filesystem is walked
     one (not mounted separately) are listed, and their contents are walked.
   - A directory with 100k+ entries that changes constantly (a browser cache) is
     re-read on each search, which costs tens of milliseconds.
+- **Entry-level updates:** every index entry records where in its directory it lives
+  (the directory block on ext4, the name-table block on ZFS, the entry's index number
+  on btrfs). A catch-up reads only the pieces of a directory that changed and replaces
+  exactly the entries that lived in them, so one new file in a directory of 100,000
+  costs a couple of block reads. btrfs deletions leave no item behind: they are found
+  by probing the gaps around the changed leaves, and the result is checked against the
+  directory's size, which btrfs keeps equal to twice the total length of its names. A
+  mismatch, or anything unusual, falls back to reading the directory whole.
 - Output streams as results are found, from all filesystems at once. Use `-s` to sort.
 - Directories that ext4's checksums reject (for example torn by a concurrent write) are
   retried, then read through the mount with `getdents`.
@@ -205,6 +213,22 @@ Typical numbers on a desktop with 4.8M files on two NVMe ext4 filesystems, 1.4M 
 | ext4 catch-up after creating 50,000 files | 28 ms | - |
 | ZFS catch-up after a few changes | 3-6 ms (plus ~40 ms for the nudge) | - |
 | Unprivileged fallback walk of the ext4 filesystems | 0.16 s (cached) | 2.4 s |
+
+### Watching changes
+
+`sudo ffind --follow [PATH] [NAME]` prints changes as each poll finds them:
+
+```text
++ /home/me/report.txt                created
+> /home/me/report.txt -> /home/me/final.txt   renamed
+- /home/me/old/                      deleted (a deleted tree lists its contents too)
+```
+
+It compares the index before and after each poll (every second, `--watch SECS` to
+change it), so a file that is created and deleted between two polls never appears.
+A rename is reported as one line when the inode is known to be older than the poll
+(ext4 and ZFS reuse inode numbers); on 128-byte ext inodes, which have no creation
+time, it shows as a deletion and a creation.
 
 ### Daemon mode
 
