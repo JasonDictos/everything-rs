@@ -347,25 +347,28 @@ enum Source {
 }
 
 impl Source {
-    /// Whether inode `ino` (an index number) already existed at `since` (nanoseconds
-    /// since the epoch).
-    /// ext4 and ZFS reuse inode numbers, so a name that vanished and a name that
-    /// appeared with the same number are a rename only if the inode is older than the
-    /// window they happened in. `None` if that can't be told.
-    fn existed_before(&self, ino: u32, since: i64) -> Option<bool> {
+    /// When each of these inodes (index numbers) was created, in nanoseconds since the
+    /// epoch. Inodes whose creation time can't be told are left out.
+    fn created_at(&self, inos: &[u32]) -> HashMap<u32, i64> {
         match self {
-            Source::Ext4(fs) => {
-                let d = ext4::par::read_inodes(fs, &[ino], true).ok()?.into_iter().next()?.1?;
-                Some(d.inode.crtime_ns? < since)
-            }
-            Source::Zfs(s) => {
-                // The root directory and number 2 trade places in the index.
-                let obj = if ino == index::ROOT_INO { s.ds.root } else if ino as u64 == s.ds.root { index::ROOT_INO as u64 } else { ino as u64 };
-                Some((zfs::dsl::object_crtime(&s.pool, &s.ds.os, obj).ok()?? as i64) < since)
-            }
-            // btrfs never reuses an inode number.
-            Source::Btrfs(_) | Source::Closed => Some(true),
+            Source::Ext4(fs) => ext4::par::read_inodes(fs, inos, true)
+                .map(|v| v.into_iter().filter_map(|(i, d)| Some((i, d?.inode.crtime_ns?))).collect())
+                .unwrap_or_default(),
+            Source::Zfs(s) => inos
+                .iter()
+                .filter_map(|&ino| {
+                    // The root directory and number 2 trade places in the index.
+                    let obj = if ino == index::ROOT_INO { s.ds.root } else if ino as u64 == s.ds.root { index::ROOT_INO as u64 } else { ino as u64 };
+                    Some((ino, zfs::dsl::object_crtime(&s.pool, &s.ds.os, obj).ok()?? as i64))
+                })
+                .collect(),
+            Source::Btrfs(_) | Source::Closed => HashMap::new(),
         }
+    }
+
+    /// btrfs never gives an inode number to a second file; ext4 and ZFS do.
+    fn reuses_inodes(&self) -> bool {
+        !matches!(self, Source::Btrfs(_) | Source::Closed)
     }
 
     /// ZFS: the root directory's object number (it trades places with 2 in the index).
@@ -392,6 +395,12 @@ struct Loaded {
     src: Source,
     /// When the last catch-up of this database started (nanoseconds since the epoch).
     seen_at: i64,
+    /// `--follow`: creation times of the files the last catch-up reported as new. They may
+    /// be younger than `seen_at` (created while it waited for a commit), so their exact
+    /// creation time is what identifies them in the next one.
+    newborn: HashMap<u32, i64>,
+    /// Counts the catch-ups that found changes.
+    events_seen: u64,
 }
 
 fn now_ns() -> i64 {
@@ -415,7 +424,7 @@ enum Saved {
 
 /// Turns the entries a catch-up added and removed into events with full paths. A
 /// removal and an addition of the same, older inode are reported as one rename.
-fn events_of(m: &Mount, l: &Loaded, added: Vec<index::EntryChange>, removed: Vec<(index::EntryChange, Option<Vec<u8>>)>, since: i64) -> Vec<Event> {
+fn events_of(m: &Mount, l: &mut Loaded, added: Vec<index::EntryChange>, removed: Vec<(index::EntryChange, Option<Vec<u8>>)>, since: i64) -> Vec<Event> {
     // A mount of a subdirectory shows other paths than the index's: leave it out.
     if m.is_partial() {
         return Vec::new();
@@ -439,6 +448,18 @@ fn events_of(m: &Mount, l: &Loaded, added: Vec<index::EntryChange>, removed: Vec
             by_ino.entry(c.ino).or_default().push(i);
         }
     }
+    // Creation times of the new entries' inodes. Capped: past this many at once, a rename
+    // among them may be reported as a deletion and a creation.
+    const MAX_AGES: usize = 4096;
+    let inos: Vec<u32> = added.iter().map(|a| a.ino).filter(|&i| i > 2).take(MAX_AGES).collect();
+    let created = l.src.created_at(&inos);
+    let before = std::mem::replace(&mut l.newborn, created);
+    l.events_seen += 1;
+    let created = &l.newborn;
+    // Was this inode already known at the last catch-up, as the same file?
+    let same_file = |ino: u32| -> bool {
+        ino > 2 && (!l.src.reuses_inodes() || created.get(&ino).is_some_and(|c| *c < since || before.get(&ino) == Some(c)))
+    };
     let mut out = Vec::new();
     for a in added {
         let Some(dir) = l.snap.internal_path(a.dir) else { continue };
@@ -447,7 +468,7 @@ fn events_of(m: &Mount, l: &Loaded, added: Vec<index::EntryChange>, removed: Vec
         // inode is older than this window (its number wasn't just reused).
         let from = by_ino.get_mut(&a.ino).and_then(|list| {
             let k = list.iter().position(|&i| gone[i].as_ref().is_some_and(|(c, _)| c.ftype == a.ftype))?;
-            if a.ino <= 2 || l.src.existed_before(a.ino, since) != Some(true) {
+            if !same_file(a.ino) {
                 return None;
             }
             gone[list.swap_remove(k)].take()
@@ -617,8 +638,12 @@ impl Dbs {
         // Recorded as of the start: something created while this runs may or may not
         // be seen by it, so only what predates the start is known to be in the index.
         let started = now_ns();
+        let generation = l.events_seen;
         let r = self.catch_up_inner(m, l);
         l.seen_at = started;
+        if l.events_seen == generation {
+            l.newborn.clear(); // nothing changed: whatever was new is older than `seen_at` now
+        }
         r
     }
 
@@ -726,7 +751,7 @@ impl Dbs {
         let open = t.elapsed();
         match snap {
             Some(snap) => {
-                let mut l = Loaded { snap, files, report: Report::default(), open, nudge: None, persist: Persist::Nothing, lock, view_root, src, seen_at: now_ns() };
+                let mut l = Loaded { snap, files, report: Report::default(), open, nudge: None, persist: Persist::Nothing, lock, view_root, src, seen_at: now_ns(), newborn: HashMap::new(), events_seen: 0 };
                 self.catch_up(m, &mut l)?;
                 Ok(l)
             }
@@ -737,7 +762,7 @@ impl Dbs {
                 }
                 let (snap, mut report) = self.build(m, &mut src)?;
                 report.mode = "full build (no database yet)".into();
-                Ok(Loaded { snap, files, report, open, nudge, persist: Persist::Base, lock, view_root, src, seen_at: now_ns() })
+                Ok(Loaded { snap, files, report, open, nudge, persist: Persist::Base, lock, view_root, src, seen_at: now_ns(), newborn: HashMap::new(), events_seen: 0 })
             }
         }
     }

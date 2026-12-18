@@ -128,8 +128,10 @@ feed_until() {
 }
 follow_feed() {
   local f="$MNT/fw"
-  : > "$WORK/follow.out"
-  sudo env FFIND_INDEX_REMOVABLE=1 FFIND_ZFS_DEVS="$(devlist)" FFIND_CACHE_DIR="$CACHE" "$FF" --sync-wait 30000 --watch 0.5 --follow "$MNT" > "$WORK/follow.out" 2> "$WORK/follow.err" &
+  : > "$WORK/follow.out"; : > "$WORK/follow.err"   # (the last variant's "following" must not count)
+  # Commits that are slow to start, as on a busy disk: files created after a poll began
+  # are then already part of it.
+  sudo env FFIND_TEST_SLOW_COMMIT_MS=300 FFIND_INDEX_REMOVABLE=1 FFIND_ZFS_DEVS="$(devlist)" FFIND_CACHE_DIR="$CACHE" "$FF" --sync-wait 30000 --watch 0.5 --follow "$MNT" > "$WORK/follow.out" 2> "$WORK/follow.err" &
   # It starts by indexing every filesystem on the machine, which takes a while when the
   # caches are cold.
   local feed=$! end=$((SECONDS + 300))
@@ -145,6 +147,18 @@ follow_feed() {
   feed_until "+ $f/" "+ $f/one" "+ $f/d/" "+ $f/d/inner"
   mv "$f/one" "$f/two"; mv "$f/d" "$f/e"
   if [[ -z "${NO_RENAME:-}" ]]; then feed_until "> $f/one -> $f/two" "> $f/d/ -> $f/e/"; else feed_until "+ $f/two" "+ $f/e/"; fi
+  # Files created at different moments of the poll cycle and renamed as soon as they show.
+  local i split=0
+  for i in 1 2 3 4 5 6 7 8; do
+    sleep "0.$((i * 11 % 8))"; : > "$f/g$i"; feed_until "+ $f/g$i"; mv "$f/g$i" "$f/h$i"
+  done
+  if [[ -z "${NO_RENAME:-}" ]]; then
+    feed_until "> $f/g8 -> $f/h8"
+    for i in 1 2 3 4 5 6 7 8; do has "> $f/g$i -> $f/h$i" || split=$((split+1)); done
+    [[ $split -eq 0 ]] && ok "change feed: renames of just-created files (8 of 8)" || bad "change feed: $split of 8 renames of just-created files not recognised"
+  else
+    feed_until "+ $f/h8"
+  fi
   rm "$f/two"; : > "$f/three"
   feed_until "- $f/two" "+ $f/three"
   rm -rf "$f"

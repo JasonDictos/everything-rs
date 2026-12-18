@@ -23,6 +23,11 @@ static HELPER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::ne
 /// # Safety
 /// Runs raw syscalls and may fork and exec; call it in a process that is about to exit.
 unsafe fn commit(path: &std::ffi::CStr, pool: Option<&std::ffi::CStr>, btrfs: bool) {
+    // Tests: a commit that is slow to start, as on a busy disk. It then includes changes
+    // made after the search (or poll) that asked for it began.
+    if let Some(ms) = std::env::var("FFIND_TEST_SLOW_COMMIT_MS").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
     if let Some(pool) = pool {
         let pid = libc::fork();
         if pid == 0 {
