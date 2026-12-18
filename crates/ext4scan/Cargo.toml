@@ -4,6 +4,12 @@ description = "Proof-of-concept: enumerate an ext4 filesystem by reading its met
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["ext4", "filesystem", "forensics", "debugfs", "linux"]
+categories = ["command-line-utilities", "filesystem"]
+publish = false
 
 [dependencies]
 ext4 = { path = "../ext4" }

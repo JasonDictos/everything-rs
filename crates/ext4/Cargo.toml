@@ -1,8 +1,13 @@
 [package]
 name = "ext4"
-description = "Read-only ext4 metadata parser for bulk namespace enumeration"
+description = "Zero-dependency read-only ext4 parser: superblock, inode tables, extents, htree directories, metadata_csum, jbd2 journal"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["ext4", "filesystem", "jbd2", "parser", "linux"]
+categories = ["filesystem", "parser-implementations", "os::linux-apis"]
 
 [dependencies]

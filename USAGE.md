@@ -1,4 +1,4 @@
-# fe
+# fe user guide
 
 Instant file-name search for Linux. ext2/3/4 filesystems are read straight from their
 metadata (inode tables and directory blocks) and kept current through a cursor on the
@@ -9,6 +9,27 @@ already much faster than `find`.
 fe [OPTIONS] <NAME>            search every indexed filesystem
 fe [OPTIONS] <PATH>            list PATH (-r: everything below it)
 fe [OPTIONS] <PATH> <NAME>     search in PATH (-r: and below)
+```
+
+## Install
+
+```sh
+git clone https://github.com/JasonDictos/fe && cd fe
+./install.sh                 # builds with cargo, installs to /usr/local/bin (sudo if needed)
+./install.sh --user          # or into ~/.local/bin without root
+./install.sh --setcap        # also grant cap_dac_read_search (single-user machines)
+./install.sh --uninstall
+```
+
+The installer needs a Rust toolchain ([rustup.rs](https://rustup.rs)). On a system with
+an older toolchain, `cargo install --path crates/fe` works too.
+
+First run as root builds the index (about 1–2 s per million files); every run after
+that reads it and catches up from the journal in milliseconds:
+
+```sh
+sudo fe --stats -c zzz       # build the index now, show timings
+sudo fe passwd
 ```
 
 ## Patterns
@@ -34,6 +55,7 @@ correctly (`-a 'ÜBER*'` matches `über.txt`). Quote globs so the shell doesn't 
 -0  NUL-separated              -A  also walk non-indexed filesystems (zfs, xfs, ...)
 --size +1G | -10k | 4096       --mtime -15m | +30d (units s m h d w; default d)
 --no-index  --rebuild  --status  --stats  -j N threads  -q quiet
+--no-sync  --sync-wait MS     skip / bound the journal commit nudge
 ```
 
 Short flags combine: `-rat f`, `-ran 20`.
@@ -106,16 +128,39 @@ fe /SsdArray -r '*.iso'          # a path on ZFS is walked automatically
 
 | Filesystem | First run | Later runs |
 |---|---|---|
-| ext2/3/4 | Reads all inode tables (bitmap-guided) and directory blocks in parallel from the block device, then saves the index (`/var/cache/fe/<uuid>.idx` as root, otherwise `~/.cache/fe/`) | Follows the jbd2 journal from the saved cursor and re-reads only the directories whose inodes were logged since. If the journal wrapped past the cursor, or after a remount, it re-checks every directory inode's mtime/ctime instead |
-| Everything else, or ext4 without permission | Parallel `getdents` walk with work stealing; never crosses mounts or follows symlinks | Same |
+| ext2/3/4 | Reads all inode tables (bitmap-guided) and directory blocks in parallel straight from the block device, then saves an on-disk database | Opens the database with `mmap` (under 2 ms), follows the jbd2 journal from the saved cursor, and re-reads only the directories whose inodes were logged since |
+| Everything else (ZFS, XFS, btrfs, NFS, ...), or ext4 without permission | Parallel `getdents` walk with work stealing; never crosses mounts or follows symlinks | Same |
 
+**No daemon.** Each run keeps the database current by itself:
+
+- `<uuid>.db` is the base index, searched in place through `mmap`.
+- `<uuid>.log` is an append-only change log (CRC-checked records: changed directories
+  with their new contents, removed directories, and the journal cursor). Each run
+  replays it, appends what it caught up on, and folds it back into a new base once it
+  grows past 1/8 of the base. A torn tail from a crash is ignored.
+- Databases live in `/var/cache/fe/` (root, mode 0600) or `~/.cache/fe/`.
+- **Commit nudge:** ext4 only writes its journal every 5 s. To see files created a moment
+  ago, `fe` starts a detached `syncfs()` before searching and waits up to 100 ms for it
+  (`--sync-wait MS`, or `--no-sync` to skip). Without it, changes appear after the next
+  commit.
+- **Journal wrapped or untrusted cursor:** if more was written than the journal holds
+  since the last run, or the filesystem was checked or resized, `fe` instead re-checks
+  every directory inode's mtime/ctime (a "sweep", about 1 s) and continues from there.
+  A plain remount or reboot keeps the cursor.
 - Output streams as results are found, from all filesystems at once. Use `-s` to sort.
-- Changes become visible once ext4 commits its journal (every 5 s by default, `commit=`
-  mount option).
-- Directories ext4's checksums reject (for example torn by a concurrent write) are
-  retried, then read with `getdents` through the mount.
+- Directories that ext4's checksums reject (for example torn by a concurrent write) are
+  retried, then read through the mount with `getdents`.
 - Results are filtered to directories the calling user can read (`access(2)`), unless
   you run it as root.
+
+Typical numbers on a desktop with 4.8M files on two NVMe ext4 filesystems:
+
+| | fe | find |
+|---|---|---|
+| First index build | 6.5 s | - |
+| Name search, warm (`fe passwd`, 3705 hits) | 0.05 s | 2.4 s (page cache warm) |
+| Catch up after creating 50,000 files | 28 ms | - |
+| Unprivileged fallback walk of everything | 0.16 s (cached) | 2.4 s |
 
 ### Permissions
 
@@ -136,6 +181,7 @@ faster than `find`.
 ### Status
 
 ```sh
-sudo fe --status      # index sizes, saved journal cursor, what the next run will do
-sudo fe --stats foo   # per-filesystem timings: load, catch-up mode, search
+sudo fe --status      # database sizes, journal cursor, what the next run will do
+sudo fe --stats foo   # per-filesystem timings: open, nudge, catch-up, search
+sudo fe --rebuild -c x   # throw the database away and rebuild it
 ```

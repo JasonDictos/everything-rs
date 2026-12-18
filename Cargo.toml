@@ -5,7 +5,11 @@ members = ["crates/ext4", "crates/ext4scan", "crates/fe"]
 [workspace.package]
 edition = "2021"
 version = "0.1.0"
-license = "MIT OR Apache-2.0"
+license = "MIT"
+authors = ["Jason Dictos"]
+repository = "https://github.com/JasonDictos/fe"
+homepage = "https://github.com/JasonDictos/fe"
+readme = "README.md"
 
 [profile.release]
 debug = 1
