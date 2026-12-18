@@ -644,6 +644,11 @@ fn hidden_dirs(s: &Snapshot, m: &Mount, mounts: &[Mount]) -> HashSet<u32> {
     let mut h = HashSet::new();
     for n in mounts::below(mounts, &m.point) {
         if let Ok(rel) = n.point.strip_prefix(&m.point) {
+            // A directory bind-mounted onto itself (systemd's ProtectSystem does this to
+            // /usr and /etc) still shows the same files: nothing is hidden.
+            if n.dev == m.dev && n.source == m.source && n.root == m.root.join(rel) {
+                continue;
+            }
             if let Some(ino) = s.resolve(&m.root.join(rel)) {
                 h.insert(ino);
             }

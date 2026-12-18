@@ -12,8 +12,8 @@ RestartSec=5
 # runs in a worker that switches to the calling user. Every local user sees every file
 # name. To limit that to one group (others then see only what they could list), add:
 #   Environment=FFIND_GROUP=wheel
-ProtectSystem=full
-ReadWritePaths=/var/cache/ffind
+# No mount sandboxing (ProtectSystem, ProtectHome, PrivateTmp): searches must see the
+# same mounts and paths as the users asking.
 NoNewPrivileges=yes
 
 [Install]
