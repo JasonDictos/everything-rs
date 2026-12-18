@@ -120,20 +120,35 @@ churn() { python3 "$ROOT/tests/churn.py" "$MNT" "$1" "$2"; }
 # The change feed: `ffind --follow` must report each create, delete and rename, decoded
 # from the filesystem's journal.
 has() { grep -qxF -- "$1" "$WORK/follow.out"; }
+# Waits (up to 20 s) until the feed has printed every given line. A line that never comes
+# is reported by the checks at the end.
+feed_until() {
+  local line end=$((SECONDS + 20))
+  for line in "$@"; do until has "$line" || [[ $SECONDS -ge $end ]]; do sleep 0.1; done; done
+}
 follow_feed() {
   local f="$MNT/fw"
   : > "$WORK/follow.out"
   sudo env FFIND_INDEX_REMOVABLE=1 FFIND_ZFS_DEVS="$(devlist)" FFIND_CACHE_DIR="$CACHE" "$FF" --sync-wait 30000 --watch 0.5 --follow "$MNT" > "$WORK/follow.out" 2> "$WORK/follow.err" &
-  for _ in $(seq 100); do grep -q following "$WORK/follow.err" 2>/dev/null && break; sleep 0.1; done
-  sleep 1
+  # It starts by indexing every filesystem on the machine, which takes a while when the
+  # caches are cold.
+  local feed=$! end=$((SECONDS + 300))
+  until grep -q following "$WORK/follow.err" 2>/dev/null; do
+    if [[ $SECONDS -ge $end ]] || ! kill -0 $feed 2>/dev/null; then
+      bad "change feed never started: $(head -3 "$WORK/follow.err")"
+      sudo pkill -f "ffind --sync-wait 30000 --watch 0.5 --follow $MNT" 2>/dev/null; wait 2>/dev/null
+      return
+    fi
+    sleep 0.1
+  done
   mkdir "$f"; : > "$f/one"; mkdir "$f/d"; : > "$f/d/inner"
-  sleep 2.5
+  feed_until "+ $f/" "+ $f/one" "+ $f/d/" "+ $f/d/inner"
   mv "$f/one" "$f/two"; mv "$f/d" "$f/e"
-  sleep 2.5
+  if [[ -z "${NO_RENAME:-}" ]]; then feed_until "> $f/one -> $f/two" "> $f/d/ -> $f/e/"; else feed_until "+ $f/two" "+ $f/e/"; fi
   rm "$f/two"; : > "$f/three"
-  sleep 2.5
+  feed_until "- $f/two" "+ $f/three"
   rm -rf "$f"
-  sleep 2.5
+  feed_until "- $f/" "- $f/three" "- $f/e/" "- $f/e/inner"
   sudo pkill -f "ffind --sync-wait 30000 --watch 0.5 --follow $MNT" 2>/dev/null; wait 2>/dev/null
   local miss=""
   for line in "+ $f/" "+ $f/one" "+ $f/d/" "+ $f/d/inner" "- $f/two" "+ $f/three" "- $f/" "- $f/three" "- $f/e/" "- $f/e/inner"; do
