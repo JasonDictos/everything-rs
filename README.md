@@ -50,8 +50,9 @@ milliseconds. On a second machine, a btrfs `/home` with 4.4M files indexed in 0.
 - **On-disk database**: an mmap'd base index plus an append-only, CRC-checked change log,
   compacted automatically.
 - **Optional daemon** (`ffind --watch`, or `./install.sh --service`): keeps the indexes
-  current and answers searches from any user over a Unix socket, with every name
-  visible, like Everything's service on Windows. It can be limited to one group.
+  loaded in memory and current, and answers searches from any user over a Unix socket,
+  with every name visible, like Everything's service on Windows. It can be limited to
+  one group.
 - **Tray app** (`ffind-tray`, Qt 6/QML via cxx-qt): a search-as-you-type box in the
   system tray, with open, show-in-folder and copy-path actions.
 - **Globs and path globs**: `*.rs`, `IMG_????.jpg`, `src/**/*.h`, `/home/*/.ssh/id_*`, plus

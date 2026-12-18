@@ -224,8 +224,11 @@ Who sees what through the daemon:
 | Default | Every local user sees every name in the index, like Everything's service on Windows |
 | With `FFIND_GROUP=name` set for the daemon | Members of that group (and root) see everything. Anyone else sees only what they could have listed themselves: every directory from the search root down must be readable to them |
 
-Each query runs in a worker process that loads the indexes as root and then switches
-to the calling user for good, before it looks at the arguments. So `stat` details
+The daemon keeps every index loaded in memory. Each query runs in a worker process
+forked from it, so the worker starts with the indexes already there: nothing to reopen
+and no log to replay. It tops them up with whatever changed since the daemon's last
+poll (after the commit nudge; `--no-sync` skips that and is faster), then switches to
+the calling user for good, before it looks at the arguments. So `stat` details
 (`-l`, `--size`, `--mtime`) and walks of non-indexed filesystems are always limited to
 what that user can reach. ffind is an admin tool that indexes the whole system, so on a
 shared machine where file names are sensitive, set `FFIND_GROUP` (see

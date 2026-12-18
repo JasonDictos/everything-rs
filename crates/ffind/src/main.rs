@@ -442,7 +442,7 @@ fn wants_compaction(s: &Snapshot) -> bool {
     }
     let base = s.base.mapped_bytes() as u64;
     // Every log record is replayed by each run, so a long log is folded in as well.
-    s.log_bytes > (base / 8).max(8 << 20) || s.overlay_dirs() > (s.base.dirs().len() / 8).max(4096) || s.log_records > 4096
+    s.log_bytes > (base / 8).max(8 << 20) || s.overlay_dirs() > (s.base.dirs().len() / 16).max(4096) || s.log_records > 4096
 }
 
 impl Dbs {
@@ -546,6 +546,11 @@ impl Dbs {
             Ok((report, delta)) => {
                 l.report = report;
                 if let Some(d) = delta {
+                    if self.readonly {
+                        // A query worker never writes: skip building the log record.
+                        l.snap.apply(d);
+                        return Ok(());
+                    }
                     let bytes = l.snap.encode_delta(&d);
                     l.snap.apply(d);
                     l.persist = match std::mem::replace(&mut l.persist, Persist::Nothing) {
@@ -1032,6 +1037,12 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
     let mut lfd = None;
     if unsafe { libc::geteuid() } == 0 && cfg.image.is_none() && std::env::var_os("FFIND_NO_SOCKET").is_none() {
         let path = daemon::socket_path();
+        // Started first, while this process is small: workers ask it for commit nudges.
+        let mut helper = path.clone().into_os_string();
+        helper.push(".nudge");
+        if let Err(e) = Nudge::start_helper(Path::new(&helper)) {
+            eprintln!("ffind: no nudge helper ({e}): queries fork their own");
+        }
         match daemon::listen(&path) {
             Ok(fd) => {
                 lfd = Some(fd);
@@ -1131,8 +1142,10 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
         }
         first = false;
 
-        // 2. Answer queries until the next poll is due.
-        let until = Instant::now() + every;
+        // 2. Answer queries until the next poll is due. Polling on time matters more
+        //    than never making a query wait: a worker starts from the state of the last
+        //    poll, and has to redo by itself everything that changed since.
+        let polled = Instant::now();
         loop {
             // SAFETY: plain waitpid on our own children.
             unsafe {
@@ -1141,15 +1154,17 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
                     workers -= 1;
                 }
             }
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            let since_poll = polled.elapsed();
+            if since_poll >= every {
                 break;
             }
+            let left = every - since_poll;
             let Some(fd) = lfd else {
                 std::thread::sleep(left);
                 break;
             };
             let Some(conn) = daemon::accept(fd, left) else { continue };
+            let accepted = Instant::now();
             if workers >= daemon::MAX_WORKERS {
                 unsafe { libc::close(conn) };
                 continue;
@@ -1160,7 +1175,7 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
                 0 => {
                     unsafe { libc::close(fd) };
                     let mine = std::mem::take(&mut state);
-                    let code = daemon::handle(conn, move |req| serve_one(req, mine));
+                    let code = daemon::handle(conn, move |req| serve_one(req, mine, accepted));
                     unsafe { libc::_exit(code as i32) };
                 }
                 pid if pid > 0 => workers += 1,
@@ -1221,8 +1236,9 @@ fn start_nudges(srcs: &[Src]) -> HashMap<(u32, u32), Nudge> {
 
 /// One query from the socket, in a forked worker that is still root. `state` is the
 /// daemon's loaded indexes as of its last poll.
-fn serve_one(req: daemon::Request, state: HashMap<(u32, u32, String), (Mount, Loaded)>) -> u8 {
+fn serve_one(req: daemon::Request, state: HashMap<(u32, u32, String), (Mount, Loaded)>, accepted: Instant) -> u8 {
     let t0 = Instant::now();
+    let stats = req.args.iter().any(|a| a == "--stats");
     // Nothing done as root depends on what was asked, except whether to force a commit.
     let wait = match req.args.iter().position(|a| a == "--sync-wait").and_then(|i| req.args.get(i + 1)).and_then(|v| v.parse::<u64>().ok()) {
         _ if req.args.iter().any(|a| a == "--no-sync") => None,
@@ -1267,6 +1283,9 @@ fn serve_one(req: daemon::Request, state: HashMap<(u32, u32, String), (Mount, Lo
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    if stats {
+        eprintln!("[daemon] worker ready {:.1} ms after the connection; indexes caught up {:.1} ms later", ms(t0 - accepted), ms(t0.elapsed()));
+    }
     for (key, l) in fresh {
         let cell: Cell = Arc::new(OnceLock::new());
         let _ = cell.set(Ok(Arc::new(l)));
@@ -1410,7 +1429,11 @@ fn search(mut cfg: Cfg, t0: Instant, pre: Option<(Vec<Mount>, Dbs)>) -> u8 {
     if cfg.stats {
         eprintln!("[total] {matched} matches, {written} lines written, {:.1} ms to last result", ms(t0.elapsed()));
     }
-    if !served {
+    if served {
+        // A daemon worker exits now: freeing its copy of the indexes one allocation at
+        // a time would only make the caller wait.
+        std::mem::forget(dbs);
+    } else {
         dbs.save_all(cfg.stats);
     }
     if matched > 0 {

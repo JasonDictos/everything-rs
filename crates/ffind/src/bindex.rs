@@ -88,17 +88,20 @@ impl BtrfsSrc {
                         for &d in &dirs[c * CHUNK..((c + 1) * CHUNK).min(dirs.len())] {
                             let mut l: Vec<(u32, u8, Vec<u8>)> = Vec::new();
                             let mut bad = None;
-                            let r = self.sv.read_dir(btrfs_ino(d), &mut buf, |e| {
-                                if e.name.len() > 255 {
-                                    return;
-                                }
-                                let t = if (1..=7).contains(&e.ftype) { e.ftype } else { ft::UNKNOWN };
-                                if e.subvolume {
-                                    l.push((NESTED, ft::DIR, e.name.to_vec()));
-                                } else if let Some(i) = index_ino(e.ino) {
-                                    l.push((i, t, e.name.to_vec()));
-                                } else {
-                                    bad = Some(e.ino);
+                            let r = self.sv.read_dir_owned(btrfs_ino(d), threads, &mut buf).map(|entries| {
+                                l.reserve_exact(entries.len());
+                                for e in entries {
+                                    if e.name.len() > 255 {
+                                        continue;
+                                    }
+                                    let t = if (1..=7).contains(&e.ftype) { e.ftype } else { ft::UNKNOWN };
+                                    if e.subvolume {
+                                        l.push((NESTED, ft::DIR, e.name));
+                                    } else if let Some(i) = index_ino(e.ino) {
+                                        l.push((i, t, e.name));
+                                    } else {
+                                        bad = Some(e.ino);
+                                    }
                                 }
                             });
                             if let Err(e) = r {

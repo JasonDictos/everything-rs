@@ -70,6 +70,27 @@ pub struct DirState {
     pub mtime_ns: i64,
 }
 
+/// An [`Entry`] that owns its name.
+pub struct OwnedEntry {
+    pub name: Vec<u8>,
+    pub ino: u64,
+    pub ftype: u8,
+    pub subvolume: bool,
+}
+
+/// Decodes a directory-index item.
+fn entry<'a>(it: &Item<'a>) -> Option<Entry<'a>> {
+    let d = it.data;
+    if it.kind != DIR_INDEX || d.len() < 30 {
+        return None;
+    }
+    let name_len = le16(d, 27) as usize;
+    if d.len() < 30 + name_len {
+        return None;
+    }
+    Some(Entry { name: &d[30..30 + name_len], ino: le64(d, 0), ftype: d[29], subvolume: d[8] == ROOT_ITEM })
+}
+
 pub struct Subvolume {
     dir: File,
     pub fsid: [u8; 16],
@@ -146,7 +167,12 @@ impl Subvolume {
     }
 
     /// One ioctl call: items in `r`, starting at `r.min`. Returns how many were returned.
-    fn search(&self, r: &Range, buf: &mut Buf, mut f: impl FnMut(Item)) -> io::Result<(u32, Option<(u64, u32, u64)>)> {
+    fn search(&self, r: &Range, buf: &mut Buf, f: impl FnMut(Item)) -> io::Result<(u32, Option<(u64, u32, u64)>)> {
+        self.search_n(r, u32::MAX, buf, f)
+    }
+
+    /// Like [`Self::search`], returning at most `limit` items.
+    fn search_n(&self, r: &Range, limit: u32, buf: &mut Buf, mut f: impl FnMut(Item)) -> io::Result<(u32, Option<(u64, u32, u64)>)> {
         let b = buf.bytes();
         let cap = b.len() - ARGS_HEADER;
         b[..ARGS_HEADER].fill(0);
@@ -159,7 +185,7 @@ impl Subvolume {
         put(b, 48, u64::MAX);
         b[56..60].copy_from_slice(&r.min.1.to_le_bytes());
         b[60..64].copy_from_slice(&r.max.1.to_le_bytes());
-        b[64..68].copy_from_slice(&u32::MAX.to_le_bytes());
+        b[64..68].copy_from_slice(&limit.to_le_bytes());
         put(b, KEY_SIZE, cap as u64);
         // SAFETY: the buffer is ARGS_HEADER + cap bytes, and buf_size says so.
         if unsafe { libc::ioctl(self.dir.as_raw_fd(), IOC_TREE_SEARCH_V2 as _, b.as_mut_ptr()) } != 0 {
@@ -185,22 +211,71 @@ impl Subvolume {
     }
 
     /// Calls `f` for every entry of directory `ino`, in creation order.
-    pub fn read_dir(&self, ino: u64, buf: &mut Buf, mut f: impl FnMut(Entry)) -> io::Result<()> {
-        let mut r = Range { min: (ino, DIR_INDEX, 0), max: (ino, DIR_INDEX, u64::MAX), min_transid: 0 };
+    pub fn read_dir(&self, ino: u64, buf: &mut Buf, f: impl FnMut(Entry)) -> io::Result<()> {
+        self.read_dir_range(ino, 0, u64::MAX, buf, f).map(|_| ())
+    }
+
+    /// The first directory-index number at or after `from` in directory `ino`.
+    fn index_at_or_after(&self, ino: u64, from: u64, buf: &mut Buf) -> io::Result<Option<u64>> {
+        let r = Range { min: (ino, DIR_INDEX, from), max: (ino, DIR_INDEX, u64::MAX), min_transid: 0 };
+        Ok(self.search_n(&r, 1, buf, |_| {})?.1.map(|k| k.2))
+    }
+
+    /// Reads a whole directory into memory. A huge directory (a browser cache with
+    /// 100k+ entries) is split into index ranges that are read on `threads` threads.
+    pub fn read_dir_owned(&self, ino: u64, threads: usize, buf: &mut Buf) -> io::Result<Vec<OwnedEntry>> {
+        let own = |e: Entry| OwnedEntry { name: e.name.to_vec(), ino: e.ino, ftype: e.ftype, subvolume: e.subvolume };
+        let mut out = Vec::new();
+        // One call first: nearly every directory fits in it.
+        let r = Range { min: (ino, DIR_INDEX, 0), max: (ino, DIR_INDEX, u64::MAX), min_transid: 0 };
+        let (n, last) = self.search(&r, buf, |it| {
+            if let Some(e) = entry(&it) {
+                out.push(own(e));
+            }
+        })?;
+        let Some((_, _, done)) = last.filter(|_| n > 0) else { return Ok(out) };
+        if done == u64::MAX || self.index_at_or_after(ino, done + 1, buf)?.is_none() {
+            return Ok(out);
+        }
+        // More to come. Index numbers only grow, so doubling finds an upper bound fast.
+        let start = done + 1;
+        let mut end = start.saturating_add((out.len() as u64 * 4).max(1024));
+        while end < u64::MAX / 2 && self.index_at_or_after(ino, end, buf)?.is_some() {
+            end = end.saturating_mul(2);
+        }
+        let parts = if threads > 1 && end - start > 20_000 { threads as u64 } else { 1 };
+        let step = (end - start).div_ceil(parts).max(1);
+        let ranges: Vec<(u64, u64)> = (0..parts).map(|i| (start + i * step, (start + (i + 1) * step - 1).min(end))).filter(|r| r.0 <= r.1).collect();
+        let chunks: Vec<io::Result<Vec<OwnedEntry>>> = std::thread::scope(|s| {
+            let handles: Vec<_> = ranges
+                .iter()
+                .map(|&(lo, hi)| {
+                    s.spawn(move || {
+                        let mut v = Vec::new();
+                        self.read_dir_range(ino, lo, hi, &mut Buf::new(), |e| v.push(own(e)))?;
+                        Ok(v)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for c in chunks {
+            out.extend(c?);
+        }
+        Ok(out)
+    }
+
+    /// Calls `f` for the entries of `ino` with index numbers in `[lo, hi]`.
+    fn read_dir_range(&self, ino: u64, lo: u64, hi: u64, buf: &mut Buf, mut f: impl FnMut(Entry)) -> io::Result<()> {
+        let mut r = Range { min: (ino, DIR_INDEX, lo), max: (ino, DIR_INDEX, hi), min_transid: 0 };
         loop {
             let (n, last) = self.search(&r, buf, |it| {
-                let d = it.data;
-                if it.kind != DIR_INDEX || d.len() < 30 {
-                    return;
+                if let Some(e) = entry(&it) {
+                    f(e);
                 }
-                let name_len = le16(d, 27) as usize;
-                if d.len() < 30 + name_len {
-                    return;
-                }
-                f(Entry { name: &d[30..30 + name_len], ino: le64(d, 0), ftype: d[29], subvolume: d[8] == ROOT_ITEM });
             })?;
             match last {
-                Some((_, _, off)) if n > 0 && off < u64::MAX => r.min.2 = off + 1,
+                Some((_, _, off)) if n > 0 && off < hi => r.min.2 = off + 1,
                 _ => return Ok(()),
             }
         }
