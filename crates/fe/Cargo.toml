@@ -1,0 +1,12 @@
+[package]
+name = "fe"
+description = "Instant file-name search for Linux: ext4 metadata index with a journal cursor, find-style fallback elsewhere"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ext4 = { path = "../ext4" }
+libc = "0.2"
+memchr = "2"
+memmap2 = "0.9"

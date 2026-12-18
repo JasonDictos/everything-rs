@@ -1,0 +1,8 @@
+[package]
+name = "ext4"
+description = "Read-only ext4 metadata parser for bulk namespace enumeration"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]

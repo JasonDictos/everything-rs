@@ -1,0 +1,9 @@
+[package]
+name = "ext4scan"
+description = "Proof-of-concept: enumerate an ext4 filesystem by reading its metadata directly"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ext4 = { path = "../ext4" }
