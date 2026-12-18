@@ -327,6 +327,10 @@ enum Source {
     Ext4(ext4::Fs),
     Zfs(Box<ZfsSrc>),
     Btrfs(BtrfsSrc),
+    /// Not open right now. The daemon closes btrfs between polls: its handle is a
+    /// directory on the mount, and holding that would keep the filesystem from being
+    /// unmounted.
+    Closed,
 }
 
 impl Source {
@@ -498,6 +502,7 @@ impl Dbs {
             Source::Ext4(fs) => Snapshot::build(fs, self.threads, &fb).map_err(|e| e.to_string()),
             Source::Zfs(s) => Snapshot::build_zfs(s, self.threads, &fb),
             Source::Btrfs(s) => Snapshot::build_btrfs(s, self.threads),
+            Source::Closed => Err("the filesystem is not open".into()),
         }
     }
 
@@ -507,6 +512,9 @@ impl Dbs {
     fn catch_up(&self, m: &Mount, l: &mut Loaded) -> Result<(), String> {
         // The filesystem must have committed everything up to "now": wait (briefly) for the nudge.
         l.nudge = self.nudges.get(&m.dev).map(|n| n.wait(self.deadline));
+        if matches!(l.src, Source::Closed) {
+            l.src = self.open_source(m)?.0;
+        }
         let fb = Dbs::fallback(m, l.src.root_obj());
         let outcome: Result<(Report, Option<index::Delta>), String> = match &mut l.src {
             Source::Ext4(fs) => {
@@ -541,6 +549,7 @@ impl Dbs {
                 out
             }
             Source::Btrfs(src) => l.snap.catch_up_btrfs(src, self.threads),
+            Source::Closed => Err("the filesystem could not be opened".into()),
         };
         match outcome {
             Ok((report, delta)) => {
@@ -1108,6 +1117,9 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
                                 Saved::Nothing => {}
                             }
                             l.persist = Persist::Nothing;
+                            if matches!(l.src, Source::Btrfs(_)) {
+                                l.src = Source::Closed;
+                            }
                             l
                         });
                         (key, m, r)
@@ -1276,6 +1288,10 @@ fn serve_one(req: daemon::Request, state: HashMap<(u32, u32, String), (Mount, Lo
                 s.spawn(move || {
                     // If this fails the index is still what the daemon had: use that.
                     let _ = dbs.catch_up(&m, &mut l);
+                    // Don't keep a btrfs mount busy while searching and exiting.
+                    if matches!(l.src, Source::Btrfs(_)) {
+                        l.src = Source::Closed;
+                    }
                     l.open = Duration::ZERO;
                     (key, l)
                 })

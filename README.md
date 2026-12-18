@@ -107,7 +107,7 @@ Tests, all compared against `find`:
 - `tests/e2e.sh`: 36 query, index, journal and sweep scenarios on ext4 images (no root needed).
 - `tests/daemon.sh`: 22 checks of the query socket as an ordinary user (needs root to
   start the daemon): filtering, the trusted group, Ctrl-C, concurrent clients.
-- `tests/btrfs.sh`: 26 checks on throwaway loop images (needs root and a kernel with
+- `tests/btrfs.sh`: 28 checks on throwaway loop images (needs root and a kernel with
   btrfs): RAID1, nested subvolumes, snapshots, a subvolume mounted on its own, renames,
   moves, deletes, a 30k-entry directory.
 - `tests/zfs.sh`: 50 checks on throwaway file-backed pools (needs root): seven pool

@@ -133,6 +133,16 @@ sudo btrfs subvolume delete "$MNT/snap_of_root" >/dev/null
 expect "$MNT" > "$WORK/want.txt"; listing "$MNT" > "$WORK/got.txt"
 same "after deleting the snapshot" "$WORK/want.txt" "$WORK/got.txt"
 
+# A running daemon must not keep a btrfs filesystem from being unmounted.
+SOCK="$WORK/btrfs-test.sock"
+(sudo env FFIND_SOCKET="$SOCK" FFIND_CACHE_DIR="$CACHE" setsid "$FF" --watch 0.3 --quiet >"$WORK/daemon.log" 2>&1 &)
+for _ in $(seq 50); do [[ -S "$SOCK" ]] && break; sleep 0.1; done
+sleep 1.5
+[[ "$(FFIND_SOCKET="$SOCK" "$FF" --sync-wait 30000 -c "$MNT" -r -x zz_in_subvolume 2>/dev/null)" == 1 ]] && ok "daemon serves the btrfs index" || bad "daemon does not serve the btrfs index"
+sudo umount "$MNT2" && sudo umount "$MNT" && ok "unmount works while the daemon runs" || bad "the daemon keeps the filesystem busy"
+sudo pkill -f "ffind --watch 0.3 --quiet" || true
+sudo rm -f "$SOCK" "$SOCK.nudge"
+
 echo
 echo "passed $pass, failed $fail"
 [[ $fail -eq 0 ]]
