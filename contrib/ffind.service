@@ -9,8 +9,9 @@ ExecStart=/usr/local/bin/ffind --watch 2 --quiet
 Restart=on-failure
 RestartSec=5
 # Reads block devices, writes /var/cache/ffind, serves /run/ffind.sock. Each search
-# runs in a worker that switches to the calling user. Members of the "ffind" group
-# (Environment=FFIND_GROUP=... to change it, empty to disable) get unfiltered results.
+# runs in a worker that switches to the calling user. Every local user sees every file
+# name. To limit that to one group (others then see only what they could list), add:
+#   Environment=FFIND_GROUP=wheel
 ProtectSystem=full
 ReadWritePaths=/var/cache/ffind
 NoNewPrivileges=yes

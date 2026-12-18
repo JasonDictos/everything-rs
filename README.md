@@ -46,9 +46,8 @@ milliseconds. See [USAGE.md](USAGE.md#how-it-works).
 - **On-disk database**: an mmap'd base index plus an append-only, CRC-checked change log,
   compacted automatically.
 - **Optional daemon** (`ffind --watch`, or `./install.sh --service`): keeps the indexes
-  current and answers searches from any user over a Unix socket. Members of the `ffind`
-  group see every name, like Everything's service on Windows. Everyone else is limited
-  to what they could list themselves.
+  current and answers searches from any user over a Unix socket, with every name
+  visible, like Everything's service on Windows. It can be limited to one group.
 - **Globs and path globs**: `*.rs`, `IMG_????.jpg`, `src/**/*.h`, `/home/*/.ssh/id_*`, plus
   `-a` for case-insensitive and Unicode-aware matching.
 - **find-style filters**: type (`-t f d l`), size, mtime, exact name, limit, sort,
@@ -56,8 +55,9 @@ milliseconds. See [USAGE.md](USAGE.md#how-it-works).
 - **Streaming, parallel output** from every filesystem at once.
 - **Everything else is still searched** (XFS, btrfs, FAT, /tmp): a work-stealing
   parallel `getdents` walker, typically 5-15x faster than `find`.
-- **Safe for multi-user systems**: the database is root-only (mode 0600), and results
-  for users outside the trusted group are filtered by what they can list.
+- **An admin tool**: it indexes the whole system. The database is root-only (mode 0600).
+  Without the daemon, non-root users only get what they can walk themselves. With it,
+  set `FFIND_GROUP` to filter results for users outside a group.
 - **Small**: pure Rust with 3 dependencies (`libc`, `memchr`, `memmap2`). The `ext4` and
   `zfs` parser crates have none beyond `libc`.
 
@@ -95,7 +95,7 @@ Tests, all compared against `find`:
 
 - `tests/oracle.sh`: the raw ext4 parser on 12 mkfs feature variants (no root needed).
 - `tests/e2e.sh`: 31 index, journal and sweep scenarios on ext4 images (no root needed).
-- `tests/daemon.sh`: 20 checks of the query socket as an ordinary user (needs root to
+- `tests/daemon.sh`: 22 checks of the query socket as an ordinary user (needs root to
   start the daemon): filtering, the trusted group, Ctrl-C, concurrent clients.
 - `tests/zfs.sh`: 50 checks on throwaway file-backed pools (needs root): seven pool
   layouts, a degraded RAID-Z, child datasets, renames, moved trees, deletes, rollback.

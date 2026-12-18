@@ -1042,10 +1042,12 @@ fn serve_one(req: daemon::Request) -> u8 {
         }
     });
     PRELOADED.store(true, std::sync::atomic::Ordering::Relaxed);
-    // Members of the trusted group see every name in the index, the way Everything's
-    // service works on Windows. Everyone else only sees what they could list themselves.
-    let group = std::env::var("FFIND_GROUP").unwrap_or_else(|_| "ffind".into());
-    let trusted = req.uid == 0 || (!group.is_empty() && req.is_member(&group));
+    // This is an admin tool that indexes the whole system: by default every caller sees
+    // every name, the way Everything's service works on Windows. Setting FFIND_GROUP
+    // restricts that to the group's members; other users then only see what they could
+    // list themselves.
+    let group = std::env::var("FFIND_GROUP").unwrap_or_default();
+    let trusted = req.uid == 0 || group.is_empty() || req.is_member(&group);
     TRUSTED.store(trusted, std::sync::atomic::Ordering::Relaxed);
     // Become the caller. Everything below runs with their permissions only.
     if let Err(e) = req.drop_privileges() {
@@ -1075,7 +1077,7 @@ fn serve_one(req: daemon::Request) -> u8 {
 /// worker has given up root.
 static PRELOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Set in a daemon worker whose caller is in the trusted group: index results are not
+/// Set in a daemon worker unless FFIND_GROUP excludes the caller: index results are not
 /// filtered by the caller's permissions. (The worker still runs as the caller, so
 /// `stat` details and directory walks stay limited to what they can reach.)
 static TRUSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1171,7 +1173,7 @@ fn search(mut cfg: Cfg, t0: Instant, pre: Option<(Vec<Mount>, Dbs)>) -> u8 {
     }
     if cfg.stats && served {
         let unfiltered = TRUSTED.load(std::sync::atomic::Ordering::Relaxed);
-        eprintln!("[daemon] answered for uid {}: {}", unsafe { libc::getuid() }, if unfiltered { "trusted group member, unfiltered" } else { "filtered to what this user can list" });
+        eprintln!("[daemon] answered for uid {}: {}", unsafe { libc::getuid() }, if unfiltered { "unfiltered" } else { "filtered to what this user can list" });
     }
     if cfg.stats {
         eprintln!("[total] {matched} matches, {written} lines written, {:.1} ms to last result", ms(t0.elapsed()));

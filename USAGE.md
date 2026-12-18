@@ -203,18 +203,18 @@ Who sees what through the daemon:
 
 | Caller | Results |
 |---|---|
-| Member of the `ffind` group, or root | Every name in the index, like Everything's service on Windows |
-| Anyone else | Only what they could have listed themselves: every directory from the search root down must be readable to them |
+| Default | Every local user sees every name in the index, like Everything's service on Windows |
+| With `FFIND_GROUP=name` set for the daemon | Members of that group (and root) see everything. Anyone else sees only what they could have listed themselves: every directory from the search root down must be readable to them |
 
 Each query runs in a worker process that loads the indexes as root and then switches
 to the calling user for good, before it looks at the arguments. So `stat` details
 (`-l`, `--size`, `--mtime`) and walks of non-indexed filesystems are always limited to
-what that user can reach, group member or not. Set `FFIND_GROUP` in the daemon's
-environment to use another group, or to an empty string to trust nobody.
+what that user can reach. ffind is an admin tool that indexes the whole system, so on a
+shared machine where file names are sensitive, set `FFIND_GROUP` (see
+`contrib/ffind.service`) or don't run the daemon.
 
 ```sh
-./install.sh --service           # installs contrib/ffind.service (polls every 2 s),
-                                 # creates the ffind group and adds you to it
+./install.sh --service           # installs contrib/ffind.service (polls every 2 s)
 ffind passwd                     # no sudo needed from here on
 ffind --status                   # daemon, databases and cursors
 journalctl -u ffind              # what it did

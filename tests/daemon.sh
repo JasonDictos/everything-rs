@@ -59,9 +59,13 @@ want=$("$FF" -c -x passwd); for i in $(seq 25); do "$FF" -c -x passwd >"$WORK/pa
 [[ $(cat "$WORK"/par_* | sort -u) == "$want" ]] && ok "25 clients at once agree ($want)" || bad "concurrent clients disagree: $(cat "$WORK"/par_* | sort | uniq -c | tr '\n' ' ')"
 
 start "$(id -gn)"
-{ "$FF" --stats -c zz_none 2>&1 || true; } | grep -q "trusted group member, unfiltered" && ok "trusted group recognised" || bad "trusted group not recognised"
+{ "$FF" --stats -c zz_none 2>&1 || true; } | grep -q "unfiltered" && ok "trusted group recognised" || bad "trusted group not recognised"
 [[ "$("$FF" -c zz_daemon_secret)" == 1 ]] && ok "trusted member sees the secret name" || bad "trusted member does not see it"
 [[ "$("$FF" -c -x passwd)" == "$(sudo "$FF" -c -x passwd)" ]] && ok "trusted member == root" || bad "trusted member != root"
+
+start ""
+[[ "$("$FF" -c zz_daemon_secret)" == 1 ]] && ok "default (no group set): everyone sees every name" || bad "default mode hides names"
+[[ "$("$FF" -c -x passwd)" == "$(sudo "$FF" -c -x passwd)" ]] && ok "default: user == root" || bad "default: user != root"
 
 stop
 "$FF" -c /etc -x passwd 2>/dev/null | grep -qx 1 && ok "no daemon: falls back to walking" || bad "no daemon: fallback failed"
