@@ -223,6 +223,29 @@ sudo ffind --watch 1 --stats     # or run it in a terminal and watch the changes
 
 The daemon is optional: as root, `ffind` reads the indexes itself.
 
+### Tray app
+
+`ffind-tray` is a small Qt 6 search box that lives in the system tray and runs `ffind`
+as you type. It works best with the daemon running, since it searches as you.
+
+```sh
+./install.sh --service --tray    # daemon + tray app, started at login
+ffind-tray                       # open it now
+ffind-tray --toggle              # show or hide the running one: bind this to a shortcut
+```
+
+- Type a name, a glob (`*.pdf`) or a path glob (`src/**/*.rs`). Results appear as you
+  type: the best 500 are shown, exact names and your own files first.
+- **Enter** opens the selected file, **Ctrl+Enter** shows it in the file manager,
+  **Ctrl+C** copies its path, **Esc** hides the window. Right-click for the same actions.
+- Filter to files or folders, and switch on "Match case", next to the search box.
+- Click the tray icon to show or hide the window. Closing the window keeps the app in
+  the tray; quit from the tray menu or with Ctrl+Q.
+
+Building it needs the Qt 6 development packages and a C++ compiler (the installer lists
+them if the build fails). It is written in Rust with [cxx-qt](https://github.com/KDAB/cxx-qt)
+and QML, in `crates/ffind-tray`.
+
 ### Permissions
 
 Reading the block device needs root, or the capability:

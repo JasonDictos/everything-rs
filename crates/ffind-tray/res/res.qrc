@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/ffind">
+    <file alias="ffind.svg">ffind.svg</file>
+  </qresource>
+</RCC>

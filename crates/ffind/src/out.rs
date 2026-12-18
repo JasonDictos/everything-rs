@@ -301,7 +301,8 @@ impl<'a> Batch<'a> {
             let (size, mtime) = meta.as_ref().map_or((String::from("-"), String::from("-")), |m| {
                 (human(m.len()), fmt_time(m.mtime()))
             });
-            let _ = write!(self.buf, "{} {:>6} {} ", ft::letter(t), size, mtime);
+            // Fixed width even without stat data: the app and --sort rely on it.
+            let _ = write!(self.buf, "{} {:>6} {:>16} ", ft::letter(t), size, mtime);
         }
         self.buf.extend_from_slice(path);
         self.buf.push(o.term);

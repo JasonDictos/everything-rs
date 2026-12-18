@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ffind
+GenericName=File Search
+Comment=Find any file by name, instantly
+Exec=ffind-tray --toggle
+Icon=system-search
+Categories=Utility;FileTools;Qt;
+Keywords=find;search;locate;files;everything;
+StartupNotify=false
+X-KDE-Shortcuts=Meta+Alt+F

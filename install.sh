@@ -9,12 +9,15 @@
 #   ./install.sh --service     also install and start the daemon (systemd ffind.service):
 #                              keeps the indexes current and answers searches from any
 #                              user without sudo (every user then sees every file name)
-#   ./install.sh --uninstall   remove the binary, the service and the cached databases
+#   ./install.sh --tray        also build and install the tray search app (needs the Qt 6
+#                              development packages) and start it at login
+#   ./install.sh --uninstall   remove the binaries, the service and the cached databases
 set -euo pipefail
 
 prefix=/usr/local
 setcap=0
 service=0
+tray=0
 uninstall=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -22,8 +25,9 @@ while [[ $# -gt 0 ]]; do
         --prefix) prefix="${2:?--prefix needs a directory}"; shift ;;
         --setcap) setcap=1 ;;
         --service) service=1 ;;
+        --tray) tray=1 ;;
         --uninstall) uninstall=1 ;;
-        -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "install.sh: unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -45,7 +49,8 @@ if [[ $uninstall -eq 1 ]]; then
         sudo rm -f "$unit"
         sudo systemctl daemon-reload
     fi
-    as_needed rm -f "$dest"
+    as_needed rm -f "$dest" "$bindir/ffind-tray" "$prefix/share/applications/ffind-tray.desktop"
+    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/ffind-tray.desktop"
     rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/ffind"
     if [[ -d /var/cache/ffind ]]; then sudo rm -rf /var/cache/ffind; fi
     echo "removed $dest and cached databases"
@@ -77,6 +82,26 @@ if [[ $service -eq 1 ]]; then
     sudo systemctl daemon-reload
     sudo systemctl enable --now ffind.service
     echo "started ffind.service (journalctl -u ffind to see it)"
+fi
+
+if [[ $tray -eq 1 ]]; then
+    echo "building ffind-tray (release)..."
+    if ! cargo build --release --locked -p ffind-tray; then
+        cat >&2 <<'MSG'
+
+The tray app needs Qt 6 with its development files and a C++ compiler:
+  Debian/Ubuntu: sudo apt install g++ qt6-base-dev qt6-declarative-dev \
+                   qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qt-labs-platform
+  Fedora:        sudo dnf install gcc-c++ qt6-qtbase-devel qt6-qtdeclarative-devel
+MSG
+        exit 1
+    fi
+    as_needed install -m 755 target/release/ffind-tray "$bindir/ffind-tray"
+    as_needed mkdir -p "$prefix/share/applications"
+    as_needed install -m 644 contrib/ffind-tray.desktop "$prefix/share/applications/ffind-tray.desktop"
+    auto="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+    mkdir -p "$auto" && install -m 644 contrib/ffind-tray-autostart.desktop "$auto/ffind-tray.desktop"
+    echo "installed $bindir/ffind-tray (starts at login; run 'ffind-tray' to open it now)"
 fi
 
 case ":$PATH:" in

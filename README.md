@@ -48,6 +48,8 @@ milliseconds. See [USAGE.md](USAGE.md#how-it-works).
 - **Optional daemon** (`ffind --watch`, or `./install.sh --service`): keeps the indexes
   current and answers searches from any user over a Unix socket, with every name
   visible, like Everything's service on Windows. It can be limited to one group.
+- **Tray app** (`ffind-tray`, Qt 6/QML via cxx-qt): a search-as-you-type box in the
+  system tray, with open, show-in-folder and copy-path actions.
 - **Globs and path globs**: `*.rs`, `IMG_????.jpg`, `src/**/*.h`, `/home/*/.ssh/id_*`, plus
   `-a` for case-insensitive and Unicode-aware matching.
 - **find-style filters**: type (`-t f d l`), size, mtime, exact name, limit, sort,
@@ -68,6 +70,7 @@ git clone https://github.com/JasonDictos/ffind-rs && cd ffind-rs
 ./install.sh               # or: ./install.sh --user   (~/.local/bin, no root)
 sudo ffind --stats -c x    # build the indexes once
 ./install.sh --service     # optional: root daemon, so `ffind` works without sudo
+./install.sh --tray        # optional: tray search app (needs Qt 6 dev packages)
 ```
 
 Requires Linux and a Rust toolchain ([rustup.rs](https://rustup.rs)). Reading the disks
@@ -87,6 +90,7 @@ it, `ffind` still works, using the parallel walk.
 | Crate | What |
 |---|---|
 | [`crates/ffind`](crates/ffind) | the CLI: index, cursors, glob matcher, walker, output |
+| [`crates/ffind-tray`](crates/ffind-tray) | the tray search app (Rust + QML) |
 | [`crates/ext4`](crates/ext4) | read-only ext4 + jbd2 parser |
 | [`crates/zfs`](crates/zfs) | read-only OpenZFS on-disk parser with birth-txg change traversal |
 | [`crates/ext4scan`](crates/ext4scan), [`crates/zfsscan`](crates/zfsscan) | debugging tools: dump a namespace from raw metadata |

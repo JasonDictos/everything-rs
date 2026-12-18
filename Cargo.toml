@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/ext4", "crates/ext4scan", "crates/zfs", "crates/zfsscan", "crates/ffind"]
+members = ["crates/ext4", "crates/ext4scan", "crates/zfs", "crates/zfsscan", "crates/ffind", "crates/ffind-tray"]
+# The tray app needs Qt 6: build it explicitly with `cargo build --release -p ffind-tray`.
+default-members = ["crates/ext4", "crates/ext4scan", "crates/zfs", "crates/zfsscan", "crates/ffind"]
 
 [workspace.package]
 edition = "2021"

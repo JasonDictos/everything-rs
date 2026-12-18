@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ffind tray
+Comment=Keep the ffind search box in the system tray
+Exec=ffind-tray --hidden
+Icon=system-search
+X-GNOME-Autostart-enabled=true
+NoDisplay=true

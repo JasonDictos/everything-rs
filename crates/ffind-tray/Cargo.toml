@@ -1,0 +1,19 @@
+[package]
+name = "ffind-tray"
+description = "System tray search app for ffind (Qt 6 / QML, via cxx-qt)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["find", "search", "tray", "qt", "kde"]
+categories = ["gui", "filesystem"]
+
+[dependencies]
+cxx = "1.0.95"
+cxx-qt = "0.10"
+cxx-qt-lib = { version = "0.10", features = ["qt_full"] }
+
+[build-dependencies]
+cxx-qt-build = { version = "0.10", features = ["link_qt_object_files"] }
