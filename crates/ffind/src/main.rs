@@ -403,7 +403,7 @@ fn wants_compaction(s: &Snapshot) -> bool {
     }
     let base = s.base.mapped_bytes() as u64;
     // Every log record is replayed by each run, so a long log is folded in as well.
-    s.log_bytes > (base / 8).max(8 << 20) || s.overlay_dirs() > (s.base.dirs().len() / 8).max(4096) || s.log_records > 1024
+    s.log_bytes > (base / 8).max(8 << 20) || s.overlay_dirs() > (s.base.dirs().len() / 8).max(4096) || s.log_records > 4096
 }
 
 impl Dbs {
@@ -1006,7 +1006,6 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
         }
     }
     let mut failed: HashSet<PathBuf> = HashSet::new();
-    let mut saved: HashMap<(u32, u32, String), Instant> = HashMap::new();
     let mut first = true;
     loop {
         if server > 0 {
@@ -1061,19 +1060,9 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
                 };
             }
         }
-        // Searches catch up by themselves, so a change needn't be on disk at once. Write
-        // big changes right away and small ones at most every 30 s: a directory that
-        // changes all the time (a browser cache) then doesn't grow the log on every poll.
-        let now = Instant::now();
-        dbs.save_all(false, &mut |key, l| {
-            let big = matches!(l.persist, Persist::Base) || l.report.dirs_reread + l.report.dirs_removed >= 256;
-            let due = saved.get(key).is_none_or(|t: &Instant| now.duration_since(*t) >= Duration::from_secs(30));
-            if matches!(l.persist, Persist::Nothing) || !(big || due) {
-                return false;
-            }
-            saved.insert(key.clone(), now);
-            true
-        });
+        // Written on every poll that found a change: a search then skips directories
+        // the daemon has already re-read (records are small: see `Snapshot::encode_delta`).
+        dbs.save_all(false, &mut |_, _| true);
         first = false;
         std::thread::sleep(every);
     }
@@ -1111,7 +1100,7 @@ fn start_nudges(srcs: &[Src]) -> HashMap<(u32, u32), Nudge> {
             let n = if mounts::class(&m.fstype) == Class::Btrfs {
                 // btrfs keeps recent directory updates in memory ("delayed items") until
                 // a commit; the tree search only sees them afterwards.
-                Nudge::start(&m.point)
+                Nudge::start_btrfs_commit(&m.point)
             } else if mounts::class(&m.fstype) == Class::Zfs {
                 Nudge::start_zpool_sync(m.source.split('/').next().unwrap_or(&m.source))
             } else if std::fs::File::open(mounts::device_path(m)).is_ok() {

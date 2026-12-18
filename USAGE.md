@@ -178,8 +178,9 @@ ffind /mnt/nfs -r '*.iso'           # a path on any filesystem is walked
   timestamps, and re-read whole.
   - It goes through the kernel, not the raw disk, so every RAID profile, multi-device
     layout and checksum type works.
-  - btrfs keeps recent directory updates in memory until a commit, so the commit nudge
-    is a `syncfs`, as on ext4. That matters with a long `commit=` mount option.
+  - btrfs keeps recent directory updates in memory until a commit, so a search first
+    asks for a commit of the metadata (not the file data, which `syncfs` would also
+    flush). That matters with a long `commit=` mount option.
   - Each mounted subvolume has its own index. Subvolumes and snapshots nested inside
     one (not mounted separately) are listed, and their contents are walked.
   - A directory with 100k+ entries that changes constantly (a browser cache) is
@@ -210,8 +211,7 @@ Typical numbers on a desktop with 4.8M files on two NVMe ext4 filesystems, 1.4M 
 
 - **Keeps the indexes current.** It runs the catch-up in a loop for every indexed
   filesystem, polling the ext4 journal, the ZFS uberblocks and the btrfs transaction id. It
-  never forces a commit, and an idle poll costs a few small reads. Small changes are
-  written to the database at most every 30 s (searches catch up by themselves).
+  never forces a commit, and an idle poll costs a few small reads.
 - **Answers searches from any user** on the Unix socket `/run/ffind.sock`. When you run
   `ffind` without root it sends its arguments there, and the results are written
   straight to your terminal or pipe. If no daemon is running, `ffind` walks instead.

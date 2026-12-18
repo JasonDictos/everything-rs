@@ -32,7 +32,18 @@ impl Nudge {
         Nudge::spawn(Path::new("/"), Some(pool))
     }
 
+    /// btrfs: commit the running transaction without flushing file data first, which
+    /// `syncfs` would do (slow on a busy disk, and not needed to see directory changes).
+    /// Needs root; without it this falls back to `syncfs`.
+    pub fn start_btrfs_commit(point: &Path) -> Option<Nudge> {
+        Nudge::spawn_kind(point, None, true)
+    }
+
     fn spawn(point: &Path, zpool: Option<&str>) -> Option<Nudge> {
+        Nudge::spawn_kind(point, zpool, false)
+    }
+
+    fn spawn_kind(point: &Path, zpool: Option<&str>, btrfs: bool) -> Option<Nudge> {
         let path = CString::new(point.as_os_str().as_bytes()).ok()?;
         let pool = zpool.and_then(|p| CString::new(p).ok());
         let bins: Vec<CString> =
@@ -72,7 +83,15 @@ impl Nudge {
                 } else {
                     let fd = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
                     if fd >= 0 {
-                        libc::syncfs(fd);
+                        // BTRFS_IOC_START_SYNC starts a commit and returns its transaction
+                        // id; BTRFS_IOC_WAIT_SYNC waits for that transaction.
+                        let mut transid: u64 = 0;
+                        let committed = btrfs
+                            && libc::ioctl(fd, 0x8008_9418u32 as _, &mut transid as *mut u64) == 0
+                            && libc::ioctl(fd, 0x4008_9416u32 as _, &mut transid as *mut u64) == 0;
+                        if !committed {
+                            libc::syncfs(fd);
+                        }
                     }
                 }
                 let b = 1u8;

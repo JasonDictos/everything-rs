@@ -687,9 +687,7 @@ impl Snapshot {
         let (deltas, bytes) = read_log(&files.log, gen);
         s.log_bytes = bytes;
         s.log_records = deltas.len();
-        for d in deltas {
-            s.apply(d);
-        }
+        s.replay(deltas);
         Some(s)
     }
 
@@ -751,11 +749,18 @@ impl Snapshot {
         ((removed.len() + added.len()) * 4 < od.kids.len()).then_some(DirPatch { meta: od.meta, removed, added })
     }
 
-    pub fn apply(&mut self, mut d: Delta) {
+    pub fn apply(&mut self, d: Delta) {
+        self.apply_raw(d);
+        self.finish();
+    }
+
+    /// Applies a change without refreshing the lookup tables: call [`Self::finish`]
+    /// before using the snapshot.
+    fn apply_raw(&mut self, mut d: Delta) {
         let patches = std::mem::take(&mut d.patches);
         for p in patches {
             // Already in the overlay (a big directory that keeps changing): edit it in
-            // place instead of rebuilding the whole listing for every log record.
+            // place instead of rebuilding the whole listing.
             if let Some(od) = self.ov.dirs.get_mut(&p.meta.ino) {
                 if !p.removed.is_empty() {
                     let gone: HashSet<&[u8]> = p.removed.iter().map(|n| &**n).collect();
@@ -777,6 +782,11 @@ impl Snapshot {
             self.ov.dirs.insert(od.meta.ino, od);
         }
         self.st = d.st;
+    }
+
+    /// Rebuilds the overlay's lookup tables (parents of listed directories, and which
+    /// base directories are superseded).
+    fn finish(&mut self) {
         self.ov.parent.clear();
         for (&p, od) in &self.ov.dirs {
             for (k, kid) in od.kids.iter().enumerate() {
@@ -791,6 +801,46 @@ impl Snapshot {
                 self.ov.masked[i] = true;
             }
         }
+    }
+
+    /// Replays a whole log. Differences recorded for the same directory are merged
+    /// first, so a directory that changed in a thousand records is rebuilt once.
+    fn replay(&mut self, deltas: Vec<Delta>) {
+        struct Pending {
+            meta: Meta,
+            removed: HashSet<Box<[u8]>>,
+            added: HashMap<Box<[u8]>, Kid>,
+        }
+        let mut pending: HashMap<u32, Pending> = HashMap::new();
+        fn flush(s: &mut Snapshot, st: State, p: Pending) {
+            let patch = DirPatch { meta: p.meta, removed: p.removed.into_iter().collect(), added: p.added.into_values().collect() };
+            s.apply_raw(Delta { st, patches: vec![patch], ..Default::default() });
+        }
+        for mut d in deltas {
+            // A full listing or a removal replaces whatever was pending for that directory.
+            for ino in d.removed.iter().copied().chain(d.dirs.iter().map(|o| o.meta.ino)) {
+                pending.remove(&ino);
+            }
+            for q in std::mem::take(&mut d.patches) {
+                let p = pending.entry(q.meta.ino).or_insert_with(|| Pending { meta: q.meta, removed: HashSet::new(), added: HashMap::new() });
+                p.meta = q.meta;
+                for name in q.removed {
+                    // Gone again after an earlier record added it, and gone from whatever
+                    // the snapshot lists (removing a name that isn't there does nothing).
+                    p.added.remove(&name);
+                    p.removed.insert(name);
+                }
+                for k in q.added {
+                    p.added.insert(k.name.clone(), k);
+                }
+            }
+            self.apply_raw(d);
+        }
+        let st = self.st;
+        for (_, p) in pending {
+            flush(self, st, p);
+        }
+        self.finish();
     }
 
     pub fn dir(&self, ino: u32) -> Option<D> {
