@@ -73,6 +73,9 @@ pub struct State {
     pub kbytes_written: u64,
     /// Unix seconds when the capture started (for the same-tick safety margin).
     pub updated_at: i64,
+    /// ZFS: the pool txg the index reflects (the cursor). There, `blocks_count` holds
+    /// the birth txg of the dataset's root block, to notice a rollback.
+    pub txg: u64,
 }
 
 impl State {
@@ -87,6 +90,7 @@ impl State {
         b[32..40].copy_from_slice(&self.blocks_count.to_le_bytes());
         b[40..48].copy_from_slice(&self.updated_at.to_le_bytes());
         b[48..56].copy_from_slice(&self.kbytes_written.to_le_bytes());
+        b[56..64].copy_from_slice(&self.txg.to_le_bytes());
         b
     }
     fn decode(b: &[u8]) -> State {
@@ -103,6 +107,7 @@ impl State {
             blocks_count: u64::from_le_bytes(b[32..40].try_into().unwrap()),
             updated_at: i64::from_le_bytes(b[40..48].try_into().unwrap()),
             kbytes_written: u64::from_le_bytes(b[48..56].try_into().unwrap()),
+            txg: u64::from_le_bytes(b[56..64].try_into().unwrap()),
         }
     }
     fn capture(fs: &Fs, cursor: Option<Cursor>, started: i64) -> State {
@@ -119,6 +124,7 @@ impl State {
             blocks_count: sb.blocks_count,
             kbytes_written: sb.kbytes_written,
             updated_at: started,
+            txg: 0,
         }
     }
 }
@@ -572,8 +578,8 @@ pub fn assemble(mut items: Vec<(Meta, Kids)>) -> Arrays {
 // ---- snapshot: base + overlay --------------------------------------------------------
 
 #[derive(Default)]
-struct Overlay {
-    dirs: HashMap<u32, OvDir>,
+pub(crate) struct Overlay {
+    pub(crate) dirs: HashMap<u32, OvDir>,
     removed: HashSet<u32>,
     /// Effective parent of a directory listed by an overlay dir: (parent ino, kid index).
     parent: HashMap<u32, (u32, u32)>,
@@ -602,13 +608,13 @@ pub struct Report {
 /// Lists a directory through the mounted filesystem (getdents), by internal path.
 pub type Fallback<'a> = &'a (dyn Fn(&[u8]) -> Option<Vec<Kid>> + Sync);
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 pub struct Snapshot {
     pub base: Base,
-    ov: Overlay,
+    pub(crate) ov: Overlay,
     pub st: State,
     pub log_bytes: u64,
     pub log_records: usize,
@@ -795,6 +801,16 @@ impl Snapshot {
             ino = p;
         }
         None
+    }
+
+    /// Known directories with an inode number in `[lo, hi)`.
+    pub(crate) fn dirs_in_range(&self, lo: u64, hi: u64) -> Vec<u32> {
+        let d = self.base.dirs();
+        let a = d.partition_point(|r| (r.ino as u64) < lo);
+        let b = d.partition_point(|r| (r.ino as u64) < hi);
+        let mut v: Vec<u32> = (a..b).filter(|&i| !self.ov.masked[i]).map(|i| d[i].ino).collect();
+        v.extend(self.ov.dirs.keys().filter(|&&i| (i as u64) >= lo && (i as u64) < hi));
+        v
     }
 
     /// Folds the overlay into fresh base arrays.

@@ -1,14 +1,14 @@
-//! fe-bench: measures the on-disk database with real-world names, no root needed.
+//! ffind-bench: measures the on-disk database with real-world names, no root needed.
 //!
-//!   fe-bench <workdir> <root>...
+//!   ffind-bench <workdir> <root>...
 //!
 //! Walks the given trees (readdir, as the current user), builds a database with
-//! synthetic inode numbers in exactly the format `fe` uses, then times
+//! synthetic inode numbers in exactly the format `ffind` uses, then times
 //! writing, opening (mmap), searching, change-log append and replay, and compaction.
 
-use fe::glob::Pattern;
-use fe::index::{self, assemble, Base, DbFiles, Delta, Kid, Kids, Meta, OvDir, Scope, Snapshot, View, ROOT_INO};
-use fe::out::{self, ft, OutOpts};
+use ffind::glob::Pattern;
+use ffind::index::{self, assemble, Base, DbFiles, Delta, Kid, Kids, Meta, OvDir, Scope, Snapshot, View, ROOT_INO};
+use ffind::out::{self, ft, OutOpts};
 use std::collections::HashSet;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -21,7 +21,7 @@ fn ms(t: Instant) -> f64 {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 2 {
-        eprintln!("usage: fe-bench <workdir> <root>...");
+        eprintln!("usage: ffind-bench <workdir> <root>...");
         std::process::exit(2);
     }
     let work = PathBuf::from(&args[0]);

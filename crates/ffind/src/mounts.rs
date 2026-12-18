@@ -19,6 +19,8 @@ pub struct Mount {
 pub enum Class {
     /// ext2/3/4: indexed from raw metadata.
     Ext4,
+    /// ZFS: indexed from the pool's devices, following transaction groups.
+    Zfs,
     /// A real local filesystem we don't parse: walked like `find`.
     Local,
     /// Pseudo, volatile, image or remote filesystems: only searched when the given
@@ -29,6 +31,7 @@ pub enum Class {
 pub fn class(fstype: &str) -> Class {
     match fstype {
         "ext2" | "ext3" | "ext4" => Class::Ext4,
+        "zfs" => Class::Zfs,
         "proc" | "sysfs" | "devtmpfs" | "devpts" | "tmpfs" | "ramfs" | "cgroup" | "cgroup2"
         | "securityfs" | "debugfs" | "tracefs" | "pstore" | "bpf" | "mqueue" | "hugetlbfs"
         | "configfs" | "fusectl" | "autofs" | "binfmt_misc" | "efivarfs" | "nsfs"

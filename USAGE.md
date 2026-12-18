@@ -1,35 +1,36 @@
-# fe user guide
+# ffind user guide
 
-Instant file-name search for Linux. ext2/3/4 filesystems are read straight from their
-metadata (inode tables and directory blocks) and kept current through a cursor on the
-ext4 journal. Every other filesystem falls back to a parallel directory walk, which is
-already much faster than `find`.
+Instant file-name search for Linux. ext2/3/4 and ZFS filesystems are read straight from
+their on-disk metadata and kept current through a cursor on each one's own change
+record: the ext4 journal, and ZFS transaction groups. Every other filesystem falls back
+to a parallel directory walk, which is already much faster than `find`.
 
 ```
-fe [OPTIONS] <NAME>            search every indexed filesystem
-fe [OPTIONS] <PATH>            list PATH (-r: everything below it)
-fe [OPTIONS] <PATH> <NAME>     search in PATH (-r: and below)
+ffind [OPTIONS] <NAME>            search every indexed filesystem
+ffind [OPTIONS] <PATH>            list PATH (-r: everything below it)
+ffind [OPTIONS] <PATH> <NAME>     search in PATH (-r: and below)
 ```
 
 ## Install
 
 ```sh
-git clone https://github.com/JasonDictos/fe && cd fe
+git clone https://github.com/JasonDictos/ffind-rs && cd ffind-rs
 ./install.sh                 # builds with cargo, installs to /usr/local/bin (sudo if needed)
 ./install.sh --user          # or into ~/.local/bin without root
 ./install.sh --setcap        # also grant cap_dac_read_search (single-user machines)
+./install.sh --service       # also install and start the index daemon (optional)
 ./install.sh --uninstall
 ```
 
 The installer needs a Rust toolchain ([rustup.rs](https://rustup.rs)). On a system with
-an older toolchain, `cargo install --path crates/fe` works too.
+an older toolchain, `cargo install --path crates/ffind` works too.
 
 First run as root builds the index (about 1–2 s per million files); every run after
 that reads it and catches up from the journal in milliseconds:
 
 ```sh
-sudo fe --stats -c zzz       # build the index now, show timings
-sudo fe passwd
+sudo ffind --stats -c zzz       # build the index now, show timings
+sudo ffind passwd
 ```
 
 ## Patterns
@@ -52,10 +53,11 @@ correctly (`-a 'ÜBER*'` matches `über.txt`). Quote globs so the shell doesn't 
 -r  recurse below PATH         -a  ignore case          -x  exact name
 -t  types: f d l b c p s       -l  long (type size mtime path)
 -n  limit                      -s  sort by path         -c  count only
--0  NUL-separated              -A  also walk non-indexed filesystems (zfs, xfs, ...)
+-0  NUL-separated              -A  also walk non-indexed filesystems (xfs, btrfs, ...)
 --size +1G | -10k | 4096       --mtime -15m | +30d (units s m h d w; default d)
 --no-index  --rebuild  --status  --stats  -j N threads  -q quiet
---no-sync  --sync-wait MS     skip / bound the journal commit nudge
+--no-sync  --sync-wait MS     skip / bound the commit nudge
+--watch SECS                  daemon mode: keep every index current (see below)
 ```
 
 Short flags combine: `-rat f`, `-ran 20`.
@@ -63,12 +65,12 @@ Short flags combine: `-rat f`, `-ran 20`.
 ## Everyday examples
 
 ```sh
-fe nginx.conf                    # where is it, on any disk
-fe -a '*.pdf' -n 20              # first 20 PDFs, any case
-fe /etc                          # list /etc (from the index, no readdir)
-fe /etc host                     # names containing "host", directly in /etc
-fe ~/src '*.rs' -r -c            # how many Rust files under ~/src
-vim "$(fe -x -n1 Cargo.toml)"    # open the first exact match
+ffind nginx.conf                    # where is it, on any disk
+ffind -a '*.pdf' -n 20              # first 20 PDFs, any case
+ffind /etc                          # list /etc (from the index, no readdir)
+ffind /etc host                     # names containing "host", directly in /etc
+ffind ~/src '*.rs' -r -c            # how many Rust files under ~/src
+vim "$(ffind -x -n1 Cargo.toml)"    # open the first exact match
 ```
 
 ## Advanced use cases
@@ -76,52 +78,52 @@ vim "$(fe -x -n1 Cargo.toml)"    # open the first exact match
 **Find all build junk taking up space**
 
 ```sh
-fe -t d -x node_modules          # every node_modules directory
-fe -t d -x target -l             # every Rust target/ dir
-fe --size +1G -l -s '*'          # every file over 1 GiB, sorted by path
-fe -0 -t f '*.orig' | xargs -0 rm   # delete leftover merge files
+ffind -t d -x node_modules          # every node_modules directory
+ffind -t d -x target -l             # every Rust target/ dir
+ffind --size +1G -l -s '*'          # every file over 1 GiB, sorted by path
+ffind -0 -t f '*.orig' | xargs -0 rm   # delete leftover merge files
 ```
 
 **Find what changed recently.** The index tracks directories, and `--mtime` stats only
 the candidates:
 
 ```sh
-fe --mtime -15m -t f '*'         # files modified in the last 15 minutes
-fe ~ -r --mtime -1d '*.conf'     # configs you touched today
-fe /var/log -r --mtime +30d '*.gz' -l   # old rotated logs
+ffind --mtime -15m -t f '*'         # files modified in the last 15 minutes
+ffind ~ -r --mtime -1d '*.conf'     # configs you touched today
+ffind /var/log -r --mtime +30d '*.gz' -l   # old rotated logs
 ```
 
 **Audit sensitive files**
 
 ```sh
-fe '/home/*/.ssh/id_*'           # every user's private SSH keys (as root)
-fe -a '*.kdbx'                   # password databases
-fe -x .env -l                    # stray .env files, with mtimes
-fe -t f -x authorized_keys -l
+ffind '/home/*/.ssh/id_*'           # every user's private SSH keys (as root)
+ffind -a '*.kdbx'                   # password databases
+ffind -x .env -l                    # stray .env files, with mtimes
+ffind -t f -x authorized_keys -l
 ```
 
 **Code-base navigation**
 
 ```sh
-fe 'include/**/openssl/*.h'      # headers in any include tree
-fe -s '*.desktop' | fzf          # pick a launcher entry interactively
-fe ~/src -r -x Cargo.toml | xargs -n1 dirname   # every Rust workspace
-fe -c '*.so'                     # how many shared libraries are installed
+ffind 'include/**/openssl/*.h'      # headers in any include tree
+ffind -s '*.desktop' | fzf          # pick a launcher entry interactively
+ffind ~/src -r -x Cargo.toml | xargs -n1 dirname   # every Rust workspace
+ffind -c '*.so'                     # how many shared libraries are installed
 ```
 
 **Compose with other tools**
 
 ```sh
-fe -0 '*.jpg' | xargs -0 exiftool -DateTimeOriginal
-fe -t f '*.log' --size +100M -0 | xargs -0 du -h | sort -h
-fe -x Dockerfile | while read -r f; do grep -l 'FROM alpine' "$f"; done
+ffind -0 '*.jpg' | xargs -0 exiftool -DateTimeOriginal
+ffind -t f '*.log' --size +100M -0 | xargs -0 du -h | sort -h
+ffind -x Dockerfile | while read -r f; do grep -l 'FROM alpine' "$f"; done
 ```
 
-**Include ZFS, XFS, USB disks and other non-indexed filesystems**
+**Include XFS, btrfs, USB disks and other non-indexed filesystems**
 
 ```sh
-fe -A -a 'invoice*2025*'         # indexed ext4 + walk everything else
-fe /SsdArray -r '*.iso'          # a path on ZFS is walked automatically
+ffind -A -a 'invoice*2025*'         # indexed ext4 and ZFS + walk everything else
+ffind /mnt/usb -r '*.iso'           # a path on a non-indexed filesystem is walked
 ```
 
 ## How it works
@@ -129,45 +131,81 @@ fe /SsdArray -r '*.iso'          # a path on ZFS is walked automatically
 | Filesystem | First run | Later runs |
 |---|---|---|
 | ext2/3/4 | Reads all inode tables (bitmap-guided) and directory blocks in parallel straight from the block device, then saves an on-disk database | Opens the database with `mmap` (under 2 ms), follows the jbd2 journal from the saved cursor, and re-reads only the directories whose inodes were logged since |
-| Everything else (ZFS, XFS, btrfs, NFS, ...), or ext4 without permission | Parallel `getdents` walk with work stealing; never crosses mounts or follows symlinks | Same |
+| ZFS (as root) | Finds the pool's disks by their labels, takes the newest uberblock, and reads the dataset's object table and every directory (ZAP object) in parallel from the disks | Walks the object table from the newest uberblock, skipping every block not born after the saved transaction group, and re-reads only the directories that changed |
+| Everything else (XFS, btrfs, NFS, ...), or no permission to read the disks | Parallel `getdents` walk with work stealing; never crosses mounts or follows symlinks | Same |
 
-**No daemon.** Each run keeps the database current by itself:
+**No daemon needed.** Each run keeps the database current by itself:
 
 - `<uuid>.db` is the base index, searched in place through `mmap`.
 - `<uuid>.log` is an append-only change log (CRC-checked records: changed directories
   with their new contents, removed directories, and the journal cursor). Each run
   replays it, appends what it caught up on, and folds it back into a new base once it
   grows past 1/8 of the base. A torn tail from a crash is ignored.
-- Databases live in `/var/cache/fe/` (root, mode 0600) or `~/.cache/fe/`.
+- Databases live in `/var/cache/ffind/` (root, mode 0600) or `~/.cache/ffind/`.
 - **Commit nudge:** ext4 only writes its journal every 5 s. To see files created a moment
-  ago, `fe` starts a detached `syncfs()` before searching and waits up to 100 ms for it
+  ago, `ffind` starts a detached `syncfs()` before searching and waits up to 100 ms for it
   (`--sync-wait MS`, or `--no-sync` to skip). Without it, changes appear after the next
   commit.
 - **Journal wrapped or untrusted cursor:** if more was written than the journal holds
-  since the last run, or the filesystem was checked or resized, `fe` instead re-checks
+  since the last run, or the filesystem was checked or resized, `ffind` instead re-checks
   every directory inode's mtime/ctime (a "sweep", about 1 s) and continues from there.
   A plain remount or reboot keeps the cursor.
+- **ZFS cursor:** ZFS has no journal to replay, but every block pointer records the
+  transaction group (txg) it was born in, and each committed txg ends in a checksummed
+  uberblock. The saved txg is the cursor. A block that was freed and reused while being
+  read fails its checksum, and `ffind` starts again from a newer uberblock.
+  - Supported: stripes, mirrors, RAID-Z1/2/3 (also degraded: missing data is rebuilt
+    from parity), child datasets, LZ4/LZJB/ZLE or no compression, large dnodes.
+  - Not decoded: encrypted datasets, gang blocks, and zstd- or gzip-compressed
+    metadata. Affected directories are listed through the mount instead. Expanded
+    RAID-Z and dRAID pools fall back to walking.
+  - On ZFS, `sync` only commits the intent log, so the commit nudge there is
+    `zpool sync` (it forces the txg out, about 20-40 ms on SSDs).
+  - `zfs rollback` and `zfs receive -F` are detected, and the index is rebuilt.
+  - Datasets on spinning disks: the first build seeks a lot (47 s for 800k files on a
+    degraded RAID-Z2 here), and every search reads the labels and nudges the pool, which
+    wakes sleeping disks. Use `--no-sync`, or give a path elsewhere, to avoid that.
 - Output streams as results are found, from all filesystems at once. Use `-s` to sort.
 - Directories that ext4's checksums reject (for example torn by a concurrent write) are
   retried, then read through the mount with `getdents`.
 - Results are filtered to directories the calling user can read (`access(2)`), unless
   you run it as root.
 
-Typical numbers on a desktop with 4.8M files on two NVMe ext4 filesystems:
+Typical numbers on a desktop with 4.8M files on two NVMe ext4 filesystems, 1.4M on an
+8-SSD ZFS stripe and 0.8M on a degraded RAID-Z2 pool of hard drives:
 
-| | fe | find |
+| | ffind | find |
 |---|---|---|
-| First index build | 6.5 s | - |
-| Name search, warm (`fe passwd`, 3705 hits) | 0.05 s | 2.4 s (page cache warm) |
-| Catch up after creating 50,000 files | 28 ms | - |
-| Unprivileged fallback walk of everything | 0.16 s (cached) | 2.4 s |
+| First index build, ext4 (4.8M files) | 6.5 s | - |
+| First index build, ZFS on SSDs (1.4M files) | 2.0 s | - |
+| First index build, ZFS RAID-Z2 on HDDs (0.8M files) | 47 s | - |
+| Name search, all five filesystems, warm (`ffind passwd`, 4125 hits) | 0.06-0.08 s | several seconds |
+| ext4 catch-up after creating 50,000 files | 28 ms | - |
+| ZFS catch-up after a few changes | 3-6 ms (plus ~40 ms for the nudge) | - |
+| Unprivileged fallback walk of the ext4 filesystems | 0.16 s (cached) | 2.4 s |
+
+### Daemon mode
+
+`ffind --watch SECS` runs the same catch-up in a loop for every indexed filesystem. It
+polls the ext4 journal and the ZFS uberblocks, and never forces a commit. An idle poll
+costs a few small reads. Searches then find nothing left to catch up on, and a cursor
+can't fall behind a wrapped journal.
+
+```sh
+./install.sh --service           # installs contrib/ffind.service, polling every 2 s
+journalctl -u ffind              # what it did
+sudo ffind --watch 1 --stats     # or run it in a terminal and watch the changes
+```
+
+The daemon is optional. It doesn't serve queries: searches still read the database
+themselves, so they need the same permissions as before.
 
 ### Permissions
 
 Reading the block device needs root, or the capability:
 
 ```sh
-sudo setcap cap_dac_read_search+ep "$(command -v fe)"
+sudo setcap cap_dac_read_search+ep "$(command -v ffind)"
 ```
 
 With the capability, a normal user gets the instant index, and results are still
@@ -178,10 +216,14 @@ systems should run it as root, which keeps the index root-only (0600) in `/var/c
 Without either, ext4 is walked, which is still parallel and typically several times
 faster than `find`.
 
+ZFS needs root: the pool's member disks are found and read directly. For a non-root
+user a ZFS dataset is treated like any other non-indexed filesystem (walked when you
+give a path in it, or with `-A`).
+
 ### Status
 
 ```sh
-sudo fe --status      # database sizes, journal cursor, what the next run will do
-sudo fe --stats foo   # per-filesystem timings: open, nudge, catch-up, search
-sudo fe --rebuild -c x   # throw the database away and rebuild it
+sudo ffind --status      # database sizes, journal cursor, what the next run will do
+sudo ffind --stats foo   # per-filesystem timings: open, nudge, catch-up, search
+sudo ffind --rebuild -c x   # throw the database away and rebuild it
 ```

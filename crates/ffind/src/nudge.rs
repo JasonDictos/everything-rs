@@ -23,7 +23,21 @@ pub struct Nudge {
 impl Nudge {
     /// Forks the helper. Call this before any other thread exists.
     pub fn start(point: &Path) -> Option<Nudge> {
+        Nudge::spawn(point, None)
+    }
+
+    /// ZFS: `syncfs` only commits the intent log there, and the on-disk tree we read
+    /// moves when the transaction group syncs. `zpool sync` forces that (needs root).
+    pub fn start_zpool_sync(pool: &str) -> Option<Nudge> {
+        Nudge::spawn(Path::new("/"), Some(pool))
+    }
+
+    fn spawn(point: &Path, zpool: Option<&str>) -> Option<Nudge> {
         let path = CString::new(point.as_os_str().as_bytes()).ok()?;
+        let pool = zpool.and_then(|p| CString::new(p).ok());
+        let bins: Vec<CString> =
+            ["/usr/sbin/zpool", "/sbin/zpool", "/usr/local/sbin/zpool", "/usr/bin/zpool"].iter().map(|b| CString::new(*b).unwrap()).collect();
+        let (a0, a1) = (CString::new("zpool").unwrap(), CString::new("sync").unwrap());
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: plain syscalls. The child runs only async-signal-safe calls before _exit.
         unsafe {
@@ -44,9 +58,22 @@ impl Nudge {
                     libc::_exit(0);
                 }
                 libc::close(fds[0]);
-                let fd = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
-                if fd >= 0 {
-                    libc::syncfs(fd);
+                if let Some(pool) = &pool {
+                    let pid = libc::fork();
+                    if pid == 0 {
+                        let argv = [a0.as_ptr(), a1.as_ptr(), pool.as_ptr(), std::ptr::null()];
+                        for b in &bins {
+                            libc::execv(b.as_ptr(), argv.as_ptr());
+                        }
+                        libc::_exit(127);
+                    }
+                    let mut st = 0;
+                    libc::waitpid(pid, &mut st, 0);
+                } else {
+                    let fd = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
+                    if fd >= 0 {
+                        libc::syncfs(fd);
+                    }
                 }
                 let b = 1u8;
                 libc::write(fds[1], &b as *const u8 as *const libc::c_void, 1);

@@ -1,0 +1,21 @@
+[Unit]
+Description=ffind index daemon (follows the ext4 journal and ZFS transaction groups)
+Documentation=https://github.com/JasonDictos/ffind-rs
+After=local-fs.target zfs-mount.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ffind --watch 2 --quiet
+Restart=on-failure
+RestartSec=5
+Nice=10
+IOSchedulingClass=idle
+# Reads block devices and writes /var/cache/ffind; needs nothing else.
+ProtectHome=read-only
+ProtectSystem=full
+ReadWritePaths=/var/cache/ffind
+PrivateNetwork=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

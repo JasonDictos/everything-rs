@@ -1,5 +1,5 @@
 [package]
-name = "fe"
+name = "ffind"
 description = "Blazing-fast find/locate alternative for Linux: instant file search over a raw ext4 index kept current via the jbd2 journal, like Everything on Windows"
 edition.workspace = true
 version.workspace = true
@@ -13,6 +13,7 @@ categories = ["command-line-utilities", "filesystem"]
 
 [dependencies]
 ext4 = { path = "../ext4" }
+zfs = { path = "../zfs" }
 libc = "0.2"
 memchr = "2"
 memmap2 = "0.9"

@@ -1,0 +1,13 @@
+[package]
+name = "zfsscan"
+description = "Proof-of-concept: enumerate a ZFS dataset by reading the pool's devices directly"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+zfs = { path = "../zfs" }

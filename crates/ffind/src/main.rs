@@ -1,14 +1,15 @@
-//! fe: instant file-name search for Linux.
+//! ffind: instant file-name search for Linux.
 //!
 //! ext2/3/4 filesystems are indexed from raw metadata and kept current through a cursor
 //! on the jbd2 journal. Everything else is walked in parallel, like `find`.
 
-use fe::glob::Pattern;
-use fe::index::{self, Base, DbFiles, Kid, Report, Scope, Snapshot, View};
-use fe::mounts::{self, Class, Mount};
-use fe::nudge::Nudge;
-use fe::out::{self, ft, Cmp, OutOpts, Sink};
-use fe::walk;
+use ffind::glob::Pattern;
+use ffind::index::{self, Base, DbFiles, Kid, Report, Scope, Snapshot, View};
+use ffind::mounts::{self, Class, Mount};
+use ffind::nudge::Nudge;
+use ffind::out::{self, ft, Cmp, OutOpts, Sink};
+use ffind::walk;
+use ffind::zindex::{Stop, ZfsSrc};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -17,12 +18,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 
-const HELP: &str = r#"fe - instant file-name search (ext4 metadata index + journal cursor)
+const HELP: &str = r#"ffind - instant file-name search (raw ext4 and ZFS indexes that follow the journal)
 
 USAGE
-  fe [OPTIONS] <NAME>            search every indexed filesystem
-  fe [OPTIONS] <PATH>            list PATH's entries (-r: everything below)
-  fe [OPTIONS] <PATH> <NAME>     search in PATH (-r: and below)
+  ffind [OPTIONS] <NAME>            search every indexed filesystem
+  ffind [OPTIONS] <PATH>            list PATH's entries (-r: everything below)
+  ffind [OPTIONS] <PATH> <NAME>     search in PATH (-r: and below)
 
 NAME
   word          substring of the file name            readme      -> README.md (with -a)
@@ -44,42 +45,48 @@ OPTIONS
   -s, --sort           sort output by path (otherwise streamed as found)
   -c, --count          print only the number of matches
   -0, --null           NUL-terminate results (for xargs -0)
-  -A, --all-fs         global search also walks non-indexed filesystems (zfs, xfs, ...)
+  -A, --all-fs         global search also walks non-indexed filesystems (xfs, btrfs, ...)
       --no-index       never use the raw index (pure parallel walk)
       --rebuild        discard saved indexes and rebuild
-      --status         show index and journal-cursor state for each ext4 filesystem
+      --status         show index and cursor state for each ext4 and ZFS filesystem
       --stats          timing breakdown on stderr
-      --no-sync        don't nudge ext4 to commit its journal first (results may lag ~5 s)
+      --no-sync        don't force a journal/txg commit first (results may lag ~5 s)
       --sync-wait MS   how long to wait for that commit (default 100)
+      --watch SECS     daemon mode: keep every index current, polling the journals
   -j, --threads N      worker threads (default: CPUs, max 32)
   -q, --quiet          no notes on stderr
       --image IMG[:MOUNTPOINT]   (testing) search an ext4 image as if mounted there
 
 EXAMPLES
-  fe nginx.conf                         where is it, on any disk
-  fe -a '*.pdf' -n 20                   first 20 PDFs, any case
-  fe ~/src '*.rs' -r -c                 how many Rust files under ~/src
-  fe / -r -t d -x node_modules          every node_modules dir
-  fe 'include/**/openssl/*.h'           headers in any include tree
-  fe '/home/*/.ssh/id_*'                every user's SSH keys
-  fe --size +1G -l '*'                  every file over 1 GiB, with sizes
-  fe --mtime -15m -t f '*'              files changed in the last 15 minutes
-  fe -0 -t f '*.orig' | xargs -0 rm     delete leftover .orig files
-  fe . -r '*.log' --mtime +30d          old logs below the current dir
-  fe /etc                               list /etc (instant, from the index)
-  fe -A -a 'invoice*2025'               include ZFS/XFS mounts (walked)
-  vim "$(fe -x -n1 Cargo.toml)"         open the first exact match
-  fe -s -t f '*.desktop' | fzf          pick one interactively
+  ffind nginx.conf                         where is it, on any disk
+  ffind -a '*.pdf' -n 20                   first 20 PDFs, any case
+  ffind ~/src '*.rs' -r -c                 how many Rust files under ~/src
+  ffind / -r -t d -x node_modules          every node_modules dir
+  ffind 'include/**/openssl/*.h'           headers in any include tree
+  ffind '/home/*/.ssh/id_*'                every user's SSH keys
+  ffind --size +1G -l '*'                  every file over 1 GiB, with sizes
+  ffind --mtime -15m -t f '*'              files changed in the last 15 minutes
+  ffind -0 -t f '*.orig' | xargs -0 rm     delete leftover .orig files
+  ffind . -r '*.log' --mtime +30d          old logs below the current dir
+  ffind /etc                               list /etc (instant, from the index)
+  ffind -A -a 'invoice*2025'               include XFS/btrfs mounts (walked)
+  vim "$(ffind -x -n1 Cargo.toml)"         open the first exact match
+  ffind -s -t f '*.desktop' | fzf          pick one interactively
 
 HOW IT WORKS (no daemon)
   ext2/3/4: the first run reads inode tables + directory blocks straight from the block
-  device (needs root, or: sudo setcap cap_dac_read_search+ep "$(command -v fe)")
+  device (needs root, or: sudo setcap cap_dac_read_search+ep "$(command -v ffind)")
   into an on-disk database: an mmap'ed base searched in place, plus an append-only log.
   Every run nudges ext4 to commit its journal (syncfs in a detached helper, bounded
   wait), follows the jbd2 journal from the saved cursor, re-reads only directories whose
   inodes were logged, and appends that change to the log. If the journal lapped the
   cursor, or after an fsck, it re-checks every directory inode instead.
-  Other filesystems, or ext4 without permission: a parallel getdents walk, like find.
+  ZFS (as root): reads the pool's disks directly (stripes, mirrors, RAID-Z, degraded
+  too). The cursor is a transaction group: every block pointer records the txg it was
+  born in, so a catch-up walks the dataset's object table and skips everything not
+  newer than the saved txg. `zpool sync` is the commit nudge.
+  --watch SECS runs the same catch-up in a loop, as a daemon (see USAGE.md).
+  Other filesystems, or no permission: a parallel getdents walk, like find.
   Non-root users only see entries in directories they can read.
 "#;
 
@@ -99,6 +106,8 @@ struct Cfg {
     image: Option<(PathBuf, PathBuf)>,
     /// How long to wait for the commit nudge (None = don't nudge).
     sync_wait: Option<Duration>,
+    /// Daemon mode: follow every indexed filesystem at this interval.
+    watch: Option<Duration>,
     out: OutOpts,
 }
 
@@ -145,6 +154,7 @@ fn parse_args() -> Result<Cfg, String> {
         threads: ext4::par::default_threads(),
         image: None,
         sync_wait: Some(Duration::from_millis(100)),
+        watch: None,
         out: OutOpts { term: b'\n', ..Default::default() },
     };
     let mut pos: Vec<String> = Vec::new();
@@ -166,7 +176,7 @@ fn parse_args() -> Result<Cfg, String> {
                 std::process::exit(0);
             }
             "--version" => {
-                println!("fe {}", env!("CARGO_PKG_VERSION"));
+                println!("ffind {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "--recursive" => cfg.recursive = true,
@@ -183,6 +193,13 @@ fn parse_args() -> Result<Cfg, String> {
             "--stats" => cfg.stats = true,
             "--quiet" => cfg.quiet = true,
             "--no-sync" => cfg.sync_wait = None,
+            "--watch" => {
+                let secs: f64 = val(&a, &mut args)?.parse().map_err(|_| "bad --watch (seconds)".to_string())?;
+                if !(0.05..=86400.0).contains(&secs) {
+                    return Err("--watch takes seconds between 0.05 and 86400".into());
+                }
+                cfg.watch = Some(Duration::from_secs_f64(secs));
+            }
             "--sync-wait" => {
                 let ms: u64 = val(&a, &mut args)?.parse().map_err(|_| "bad --sync-wait".to_string())?;
                 cfg.sync_wait = (ms > 0).then(|| Duration::from_millis(ms));
@@ -250,7 +267,7 @@ fn parse_args() -> Result<Cfg, String> {
     let looks_like_path =
         |a: &str| a.starts_with('/') || a.starts_with("./") || a.starts_with("../") || a == "." || a == "..";
     match pos.len() {
-        0 if cfg.status => {}
+        0 if cfg.status || cfg.watch.is_some() => {}
         0 if cfg.out.size.is_some() || cfg.out.age.is_some() || cfg.out.types != 0 => {}
         0 => return Err("nothing to search for (see --help)".into()),
         1 => {
@@ -294,6 +311,36 @@ enum Persist {
     Append(Vec<u8>),
 }
 
+/// Lists a directory through the mount (getdents), for directories the raw readers
+/// can't decode. `ino` maps the kernel's inode numbers to the index's.
+fn list_via_mount(m: &Mount, ino: impl Fn(u64) -> u32 + Sync) -> impl Fn(&[u8]) -> Option<Vec<Kid>> + Sync {
+    let point = m.point.clone();
+    let bind_root = m.root != Path::new("/");
+    move |ip: &[u8]| -> Option<Vec<Kid>> {
+        if bind_root {
+            return None;
+        }
+        use std::os::unix::fs::DirEntryExt;
+        let p = point.join(std::ffi::OsStr::from_bytes(ip));
+        Some(
+            std::fs::read_dir(p)
+                .ok()?
+                .flatten()
+                .map(|e| Kid {
+                    ino: ino(e.ino()),
+                    ftype: e.file_type().map(ft::from_std).unwrap_or(ft::UNKNOWN),
+                    name: e.file_name().as_bytes().into(),
+                })
+                .collect(),
+        )
+    }
+}
+
+/// ZFS is indexed only when we can read the pool's devices (root, in practice).
+fn zfs_readable() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
 type Cell = Arc<OnceLock<Result<Arc<Loaded>, String>>>;
 
 struct Dbs {
@@ -307,26 +354,29 @@ struct Dbs {
 }
 
 fn cache_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("FFIND_CACHE_DIR") {
+        return PathBuf::from(d);
+    }
     if unsafe { libc::geteuid() } == 0 {
-        return PathBuf::from("/var/cache/fe");
+        return PathBuf::from("/var/cache/ffind");
     }
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(|| PathBuf::from("/tmp"));
-    base.join("fe")
+    base.join("ffind")
 }
 
 fn cache_dir_for(cfg: &Cfg) -> PathBuf {
     match &cfg.image {
-        Some((img, _)) => img.parent().unwrap_or(Path::new(".")).join(".fe-test-cache"),
+        Some((img, _)) => img.parent().unwrap_or(Path::new(".")).join(".ffind-test-cache"),
         None => cache_dir(),
     }
 }
 
 /// Compact when the log is large relative to the base, or the overlay is big.
 fn wants_compaction(s: &Snapshot) -> bool {
-    if std::env::var_os("FE_TEST_COMPACT").is_some() {
+    if std::env::var_os("FFIND_TEST_COMPACT").is_some() {
         return true;
     }
     let base = s.base.mapped_bytes() as u64;
@@ -340,7 +390,79 @@ impl Dbs {
         cell.get_or_init(|| self.load(m).map(Arc::new)).clone()
     }
 
+    fn lock(files: &DbFiles) -> Option<std::fs::File> {
+        // One writer per database at a time; concurrent runs still search, but don't persist.
+        std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&files.lock).ok().filter(|f| f.try_lock().is_ok())
+    }
+
+    /// ZFS: open the pool's devices, then follow transaction groups from the saved txg.
+    fn load_zfs(&self, m: &Mount) -> Result<Loaded, String> {
+        let t = Instant::now();
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.cache_dir);
+        }
+        let mut src = ZfsSrc::open(&m.source, &self.cache_dir, self.rebuild)?;
+        let files = DbFiles::new(&self.cache_dir, &src.db_name());
+        let lock = Dbs::lock(&files);
+        let root_obj = src.ds.root;
+        let fallback = list_via_mount(m, move |i| {
+            // Same numbering as the index: the root and number 2 trade places.
+            (if i == root_obj { index::ROOT_INO as u64 } else if i == index::ROOT_INO as u64 { root_obj } else { i }) as u32
+        });
+        let snap = if self.rebuild { None } else { Snapshot::open(&files, &src.uuid()) };
+        let open = t.elapsed();
+        // The nudge forces a txg out; pick up the uberblock it wrote.
+        let nudge = self.nudges.get(&m.dev).map(|n| n.wait(self.deadline));
+        src.refresh()?;
+        let mut caught = None;
+        let mut why = "full build (no database yet)".to_string();
+        if let Some(snap) = &snap {
+            for attempt in 0..40 {
+                match snap.catch_up_zfs(&src, self.threads, &fallback) {
+                    Ok(r) => {
+                        caught = Some(r);
+                        break;
+                    }
+                    Err(Stop::Rebuild(e)) => {
+                        why = format!("full build ({e})");
+                        break;
+                    }
+                    // Blocks were rewritten under us: a newer uberblock is out or due.
+                    Err(Stop::Stale) => {
+                        why = "full build (the pool kept changing under the catch-up)".into();
+                        if attempt > 0 {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        src.refresh()?;
+                    }
+                }
+            }
+        }
+        match (snap, caught) {
+            (Some(mut snap), Some((report, delta))) => {
+                let persist = match delta {
+                    Some(d) => {
+                        let bytes = Snapshot::encode_delta(&d);
+                        snap.apply(d);
+                        Persist::Append(bytes)
+                    }
+                    None => Persist::Nothing,
+                };
+                Ok(Loaded { snap, files, report, open, nudge, persist, lock })
+            }
+            _ => {
+                let (snap, mut report) = Snapshot::build_zfs(&mut src, self.threads, &fallback)?;
+                report.mode = why;
+                Ok(Loaded { snap, files, report, open, nudge, persist: Persist::Base, lock })
+            }
+        }
+    }
+
     fn load(&self, m: &Mount) -> Result<Loaded, String> {
+        if mounts::class(&m.fstype) == Class::Zfs {
+            return self.load_zfs(m);
+        }
         let t = Instant::now();
         let dev = mounts::device_path(m);
         let fs = ext4::Fs::open(&dev).map_err(|e| format!("cannot read {}: {e}", dev.display()))?;
@@ -349,34 +471,8 @@ impl Dbs {
             let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.cache_dir);
         }
         let files = DbFiles::new(&self.cache_dir, &fs.sb.uuid_string());
-        // One writer per database at a time; concurrent runs still search, but don't persist.
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&files.lock)
-            .ok()
-            .filter(|f| f.try_lock().is_ok());
-        let point = m.point.clone();
-        let bind_root = m.root != Path::new("/");
-        let fallback = move |ip: &[u8]| -> Option<Vec<Kid>> {
-            if bind_root {
-                return None;
-            }
-            use std::os::unix::fs::DirEntryExt;
-            let p = point.join(std::ffi::OsStr::from_bytes(ip));
-            Some(
-                std::fs::read_dir(p)
-                    .ok()?
-                    .flatten()
-                    .map(|e| Kid {
-                        ino: e.ino() as u32,
-                        ftype: e.file_type().map(ft::from_std).unwrap_or(ft::UNKNOWN),
-                        name: e.file_name().as_bytes().into(),
-                    })
-                    .collect(),
-            )
-        };
+        let lock = Dbs::lock(&files);
+        let fallback = list_via_mount(m, |i| i as u32);
         let snap = if self.rebuild { None } else { Snapshot::open(&files, &fs.sb.uuid) };
         let open = t.elapsed();
         // The journal must hold everything up to "now": wait (briefly) for the nudge.
@@ -432,7 +528,7 @@ impl Dbs {
                 }
             };
             match &l.persist {
-                Persist::Nothing if std::env::var_os("FE_TEST_COMPACT").is_some() && l.snap.overlay_dirs() > 0 => {
+                Persist::Nothing if std::env::var_os("FFIND_TEST_COMPACT").is_some() && l.snap.overlay_dirs() > 0 => {
                     write_base(&l.snap.compact(), "compacted base")
                 }
                 Persist::Nothing => {}
@@ -479,7 +575,14 @@ enum Src {
 fn plan(cfg: &Cfg, mounts: &[Mount]) -> (Vec<Src>, Vec<String>) {
     let mut srcs = Vec::new();
     let mut skipped = Vec::new();
-    let usable = |m: &Mount| mounts::class(&m.fstype) == Class::Ext4 && !cfg.no_index;
+    let usable = |m: &Mount| {
+        !cfg.no_index
+            && match mounts::class(&m.fstype) {
+                Class::Ext4 => true,
+                Class::Zfs => cfg.image.is_none() && zfs_readable(),
+                _ => false,
+            }
+    };
     match &cfg.path {
         None => {
             let mut seen = HashSet::new();
@@ -492,10 +595,10 @@ fn plan(cfg: &Cfg, mounts: &[Mount]) -> (Vec<Src>, Vec<String>) {
             }
             for m in mounts {
                 match mounts::class(&m.fstype) {
-                    Class::Local | Class::Ext4 if cfg.no_index || (cfg.all_fs && !usable(m)) => {
+                    Class::Local | Class::Ext4 | Class::Zfs if cfg.no_index || (cfg.all_fs && !usable(m)) => {
                         srcs.push(Src::Walk { root: m.point.clone(), rec: true });
                     }
-                    Class::Local => skipped.push(format!("{} ({})", m.point.display(), m.fstype)),
+                    Class::Local | Class::Zfs if !usable(m) => skipped.push(format!("{} ({})", m.point.display(), m.fstype)),
                     _ => {}
                 }
             }
@@ -572,7 +675,7 @@ fn run(src: &Src, cx: &Ctx) {
                         IScope::Subtree(p) => (p.clone(), true),
                     };
                     cx.notes.lock().unwrap().push(format!(
-                        "{e}\n  -> walked {} instead. For the instant index run as root, or:\n     sudo setcap cap_dac_read_search+ep \"$(command -v fe)\"",
+                        "{e}\n  -> walked {} instead. For the instant index run as root, or:\n     sudo setcap cap_dac_read_search+ep \"$(command -v ffind)\"",
                         root.display()
                     ));
                     return run(&Src::Walk { root, rec }, cx);
@@ -700,7 +803,103 @@ fn status(cfg: &Cfg, mounts: &[Mount]) -> ExitCode {
             None => println!("  database: none yet (built on first search)"),
         }
     }
+    for m in mounts.iter().filter(|m| mounts::class(&m.fstype) == Class::Zfs) {
+        if !seen.insert(m.dev) {
+            continue;
+        }
+        println!("\n{} (zfs dataset {})", m.point.display(), m.source);
+        let src = match ZfsSrc::open(&m.source, &dir, false) {
+            Ok(s) => s,
+            Err(e) => {
+                println!("  {e}  (searches here fall back to walking)");
+                continue;
+            }
+        };
+        println!(
+            "  pool: {} devices, newest txg {}; dataset last changed in txg {}",
+            src.pool.device_paths().len(),
+            src.pool.ub.txg,
+            src.ds.birth
+        );
+        let files = DbFiles::new(&dir, &src.db_name());
+        match Snapshot::open(&files, &src.uuid()) {
+            Some(s) => {
+                println!(
+                    "  database: {} ({:.1} MiB) + log ({} records, {} KiB): {} dirs, {} entries",
+                    files.base.display(),
+                    s.base.mapped_bytes() as f64 / 1048576.0,
+                    s.log_records,
+                    s.log_bytes / 1024,
+                    s.dir_count(),
+                    s.entry_count()
+                );
+                let v = if src.ds.birth <= s.st.txg { "dataset unchanged since".to_string() } else { format!("{} txgs to scan", src.pool.ub.txg - s.st.txg) };
+                println!("  cursor: txg {} -> {v}", s.st.txg);
+            }
+            None => println!("  database: none yet (built on first search)"),
+        }
+    }
     ExitCode::SUCCESS
+}
+
+/// Daemon mode: keeps every indexed filesystem's database current by following its
+/// cursor (the jbd2 journal on ext4, transaction groups on ZFS) at a fixed interval.
+/// Searches then find nothing left to catch up on. It never forces a commit: it follows
+/// what the filesystems commit on their own.
+fn watch(cfg: &Cfg, every: Duration) -> ExitCode {
+    if !cfg.quiet {
+        eprintln!("ffind: watching indexed filesystems every {:.2} s (Ctrl-C to stop)", every.as_secs_f64());
+    }
+    let mut failed: HashSet<PathBuf> = HashSet::new();
+    let mut first = true;
+    loop {
+        let mounts = mounts::read();
+        let (srcs, _) = plan(cfg, &mounts);
+        let dbs = Dbs {
+            cells: Mutex::new(HashMap::new()),
+            cache_dir: cache_dir_for(cfg),
+            threads: cfg.threads,
+            rebuild: cfg.rebuild && first,
+            live: true,
+            nudges: HashMap::new(),
+            deadline: Instant::now(),
+        };
+        std::thread::scope(|s| {
+            for src in &srcs {
+                let Src::Index { m, .. } = src else { continue };
+                let (dbs, failed) = (&dbs, &failed);
+                s.spawn(move || match dbs.get(m) {
+                    Ok(l) => {
+                        let r = &l.report;
+                        let changed = r.dirs_reread + r.dirs_removed > 0 || matches!(l.persist, Persist::Base);
+                        if cfg.stats && changed {
+                            eprintln!(
+                                "[{}] {}: {} dirs re-read, {} removed in {:.1} ms",
+                                m.point.display(),
+                                r.mode,
+                                r.dirs_reread,
+                                r.dirs_removed,
+                                ms(r.elapsed)
+                            );
+                        }
+                    }
+                    Err(e) if !failed.contains(&m.point) && !cfg.quiet => eprintln!("ffind: {}: {e}", m.point.display()),
+                    Err(_) => {}
+                });
+            }
+        });
+        for src in &srcs {
+            if let Src::Index { m, .. } = src {
+                match dbs.get(m) {
+                    Ok(_) => failed.remove(&m.point),
+                    Err(_) => failed.insert(m.point.clone()),
+                };
+            }
+        }
+        dbs.save_all(false);
+        first = false;
+        std::thread::sleep(every);
+    }
 }
 
 fn main() -> ExitCode {
@@ -708,7 +907,7 @@ fn main() -> ExitCode {
     let mut cfg = match parse_args() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("fe: {e}");
+            eprintln!("ffind: {e}");
             return ExitCode::from(2);
         }
     };
@@ -725,17 +924,20 @@ fn main() -> ExitCode {
         match std::fs::canonicalize(p) {
             Ok(c) if c.is_dir() => cfg.path = Some(c),
             Ok(_) => {
-                eprintln!("fe: {}: not a directory", p.display());
+                eprintln!("ffind: {}: not a directory", p.display());
                 return ExitCode::from(2);
             }
             Err(e) => {
-                eprintln!("fe: {}: {e}", p.display());
+                eprintln!("ffind: {}: {e}", p.display());
                 return ExitCode::from(2);
             }
         }
     }
     if cfg.status {
         return status(&cfg, &mounts);
+    }
+    if let Some(every) = cfg.watch {
+        return watch(&cfg, every);
     }
     let (srcs, skipped) = plan(&cfg, &mounts);
     // Nudge each indexed filesystem we can read to commit its journal. This must happen
@@ -744,10 +946,18 @@ fn main() -> ExitCode {
     if let (Some(_), None) = (cfg.sync_wait, &cfg.image) {
         for s in &srcs {
             if let Src::Index { m, .. } = s {
-                if !nudges.contains_key(&m.dev) && std::fs::File::open(mounts::device_path(m)).is_ok() {
-                    if let Some(n) = Nudge::start(&m.point) {
-                        nudges.insert(m.dev, n);
-                    }
+                if nudges.contains_key(&m.dev) {
+                    continue;
+                }
+                let n = if mounts::class(&m.fstype) == Class::Zfs {
+                    Nudge::start_zpool_sync(m.source.split('/').next().unwrap_or(&m.source))
+                } else if std::fs::File::open(mounts::device_path(m)).is_ok() {
+                    Nudge::start(&m.point)
+                } else {
+                    None
+                };
+                if let Some(n) = n {
+                    nudges.insert(m.dev, n);
                 }
             }
         }
@@ -759,7 +969,7 @@ fn main() -> ExitCode {
         rebuild: cfg.rebuild,
         // Images are offline, so any superblock write invalidates the cursor. Tests can
         // simulate a live mount to exercise the journal path.
-        live: cfg.image.is_none() || std::env::var_os("FE_TEST_TRUST_JOURNAL").is_some(),
+        live: cfg.image.is_none() || std::env::var_os("FFIND_TEST_TRUST_JOURNAL").is_some(),
         nudges,
         deadline: t0 + cfg.sync_wait.unwrap_or_default(),
     };
@@ -793,11 +1003,11 @@ fn main() -> ExitCode {
     unsafe { libc::close(1) };
     if !cfg.quiet {
         for n in &notes {
-            eprintln!("fe: {n}");
+            eprintln!("ffind: {n}");
         }
         if matched == 0 && !skipped.is_empty() && cfg.path.is_none() {
             eprintln!(
-                "fe: no matches in indexed filesystems; not searched: {} (use -A, or give a path)",
+                "ffind: no matches in indexed filesystems; not searched: {} (use -A, or give a path)",
                 skipped.join(", ")
             );
         }

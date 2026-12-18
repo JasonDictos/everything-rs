@@ -1,86 +1,98 @@
-# fe: find everything, instantly (Linux)
+# ffind: fast find for Linux (ext4 and ZFS)
 
-**`fe` is a blazing-fast file search CLI for Linux, written in Rust.** It's a `find`, `locate`,
+**`ffind` is a blazing-fast file search CLI for Linux, written in Rust.** It's a `find`, `locate`,
 `mlocate` and `plocate` alternative that works like [voidtools Everything](https://www.voidtools.com/)
-on Windows. Instead of the NTFS MFT, it reads **ext4 metadata straight from the block device** and
-keeps an on-disk index current by following the **ext4 (jbd2) journal**. You need no daemon, no
-`updatedb` cron job and no inotify watches, and results are never stale.
-
-*Fe is iron, the stuff rust is made of. It finds files.*
+on Windows. Instead of the NTFS MFT and USN journal, it reads **ext4 and ZFS metadata straight
+from the disks** and keeps an on-disk index current by following each filesystem's own change
+record: the **ext4 (jbd2) journal** and **ZFS transaction groups**. You need no `updatedb`
+cron job and no inotify watches, and results are never stale.
 
 ```sh
-fe nginx.conf                 # where is it, on any disk
-fe -a '*.pdf' -n 20           # first 20 PDFs, case-insensitive
-fe ~/src '*.rs' -r -c         # count Rust files under ~/src
-fe 'include/**/ssl.h'         # path globs with **
-fe --size +1G -l -s '*'       # every file over 1 GiB
-fe --mtime -15m -t f '*'      # files changed in the last 15 minutes
+ffind nginx.conf                 # where is it, on any disk
+ffind -a '*.pdf' -n 20           # first 20 PDFs, case-insensitive
+ffind ~/src '*.rs' -r -c         # count Rust files under ~/src
+ffind 'include/**/ssl.h'         # path globs with **
+ffind --size +1G -l -s '*'       # every file over 1 GiB
+ffind --mtime -15m -t f '*'      # files changed in the last 15 minutes
 ```
 
 ## Why
 
-| | `fe` | `find` | `locate` / `plocate` | `fd` |
+| | `ffind` | `find` | `locate` / `plocate` | `fd` |
 |---|---|---|---|---|
-| Name search over 4.8M files | **0.05 s** | 2.4 s | fast | walks the tree |
+| Name search over 7M files on 5 filesystems | **0.06 s** | several seconds | fast | walks the tree |
 | Sees files created a moment ago | **yes** (journal cursor + commit nudge) | yes | no (until `updatedb`) | yes |
-| Background daemon or cron | **none** | none | `updatedb` cron | none |
+| Background daemon or cron | **optional** (`--watch`) | none | `updatedb` cron | none |
 | Works on any filesystem | yes (parallel walk fallback) | yes | yes | yes |
 
-Measured on a desktop with 4.8M files on two NVMe ext4 filesystems. The first full index
-build took 6.5 s; after that, catching up on 50,000 new files took 28 ms. See
-[USAGE.md](USAGE.md#how-it-works).
+Measured on a desktop with two NVMe ext4 filesystems (4.8M files), an 8-SSD ZFS stripe
+(1.4M files) and a degraded RAID-Z2 pool of hard drives (0.8M files). First index builds
+took 6.5 s (ext4), 2 s (SSD pool) and 47 s (HDD pool). After that a catch-up takes
+milliseconds. See [USAGE.md](USAGE.md#how-it-works).
 
 ## Features
 
 - **Raw ext4 indexing**: parallel, bitmap-guided reads of inode tables and directory
   blocks (extents, htree, inline data, `metadata_csum` verified). ext2 and ext3 work too.
-- **Journal cursor**: each run resumes from the last jbd2 transaction it saw and re-reads
-  only the directories that changed. It falls back to an mtime/ctime sweep if the journal wrapped.
-- **On-disk database, no daemon**: an mmap'd base index plus an append-only, CRC-checked change log,
-  compacted automatically.
+- **ext4 journal cursor**: each run resumes from the last jbd2 transaction it saw and
+  re-reads only the directories that changed.
+- **Raw ZFS indexing**: reads the pool's devices directly: labels, uberblocks, block
+  pointers, dnodes and ZAP directories, with fletcher4/SHA-256 verification and LZ4
+  decompression. Stripes, mirrors and RAID-Z1/2/3 work, including degraded RAID-Z
+  (missing data is rebuilt from parity).
+- **ZFS transaction-group cursor**: every ZFS block pointer records the txg it was born
+  in. A catch-up walks the dataset's object table and skips everything not newer than
+  the saved txg, the way `zfs send -i` finds changes, so it reads only what changed.
+- **On-disk database**: an mmap'd base index plus an append-only, CRC-checked change log,
+  compacted automatically. No daemon is required; `ffind --watch` is there if you want one.
 - **Globs and path globs**: `*.rs`, `IMG_????.jpg`, `src/**/*.h`, `/home/*/.ssh/id_*`, plus
   `-a` for case-insensitive and Unicode-aware matching.
 - **find-style filters**: type (`-t f d l`), size, mtime, exact name, limit, sort,
   NUL-separated output for `xargs -0`.
 - **Streaming, parallel output** from every filesystem at once.
-- **Fallback for everything else** (ZFS, XFS, btrfs, NFS, FAT): a work-stealing parallel
+- **Fallback for everything else** (XFS, btrfs, NFS, FAT): a work-stealing parallel
   `getdents` walker, typically 5-15x faster than `find`.
 - **Safe for multi-user systems**: results are filtered by what the calling user can read,
   and root's database is kept at mode 0600.
-- **Small**: pure Rust with 3 dependencies (`libc`, `memchr`, `memmap2`). The `ext4` parser
-  crate has none.
+- **Small**: pure Rust with 3 dependencies (`libc`, `memchr`, `memmap2`). The `ext4` and
+  `zfs` parser crates have none beyond `libc`.
 
 ## Install
 
 ```sh
-git clone https://github.com/JasonDictos/fe && cd fe
-./install.sh            # or: ./install.sh --user   (~/.local/bin, no root)
-sudo fe --stats -c x    # build the index once
+git clone https://github.com/JasonDictos/ffind-rs && cd ffind-rs
+./install.sh               # or: ./install.sh --user   (~/.local/bin, no root)
+sudo ffind --stats -c x    # build the indexes once
+./install.sh --service     # optional: background daemon that keeps them current
 ```
 
-Requires Linux and a Rust toolchain ([rustup.rs](https://rustup.rs)). Reading the block
-device needs root, or `./install.sh --setcap` on a single-user machine. Without either,
-`fe` still works, using the parallel walk.
+Requires Linux and a Rust toolchain ([rustup.rs](https://rustup.rs)). Reading the disks
+needs root (or, for ext4, `./install.sh --setcap` on a single-user machine). Without
+it, `ffind` still works, using the parallel walk.
 
 ## Documentation
 
 - [USAGE.md](USAGE.md): user guide covering patterns, options, advanced examples, how
-  it works, permissions
+  it works, the daemon, permissions
 - [PLAN.md](PLAN.md): design notes (ext4 on-disk format, the jbd2 journal, and plans
-  for btrfs, XFS, ZFS and a GUI or tray front end)
-- `fe --help`
+  for btrfs, XFS and a GUI or tray front end)
+- `ffind --help`
 
 ## Repository layout
 
 | Crate | What |
 |---|---|
-| [`crates/fe`](crates/fe) | the CLI: index, journal catch-up, glob matcher, walker, output |
-| [`crates/ext4`](crates/ext4) | zero-dependency, read-only ext4 + jbd2 parser |
-| [`crates/ext4scan`](crates/ext4scan) | debugging tool: dump an ext4 namespace from raw metadata |
+| [`crates/ffind`](crates/ffind) | the CLI: index, cursors, glob matcher, walker, output |
+| [`crates/ext4`](crates/ext4) | read-only ext4 + jbd2 parser |
+| [`crates/zfs`](crates/zfs) | read-only OpenZFS on-disk parser with birth-txg change traversal |
+| [`crates/ext4scan`](crates/ext4scan), [`crates/zfsscan`](crates/zfsscan) | debugging tools: dump a namespace from raw metadata |
 
-Tests: `tests/oracle.sh` checks the raw parser against `find` on 12 mkfs feature
-variants. `tests/e2e.sh` runs 31 end-to-end index, journal and sweep scenarios on ext4 images.
-Neither needs root.
+Tests, all compared against `find`:
+
+- `tests/oracle.sh`: the raw ext4 parser on 12 mkfs feature variants (no root needed).
+- `tests/e2e.sh`: 31 index, journal and sweep scenarios on ext4 images (no root needed).
+- `tests/zfs.sh`: 50 checks on throwaway file-backed pools (needs root): seven pool
+  layouts, a degraded RAID-Z, child datasets, renames, moved trees, deletes, rollback.
 
 ## Related projects
 

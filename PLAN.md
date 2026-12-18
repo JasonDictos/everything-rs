@@ -1,12 +1,20 @@
 # everything-linux — Design & Implementation Plan
 
-> **Status (2026-12-17):** v0 of the `fe` CLI is built (see `USAGE.md`). It
-> includes the raw ext4 index with a jbd2 journal cursor plus sweep fallback, streaming
-> parallel output, and a work-stealing walk fallback for other filesystems. The GUI is
-> deferred and will sit on top of the CLI. Tests: `tests/oracle.sh` (parser, 12 feature
-> sets) and `tests/e2e.sh` (CLI, resume paths), both runnable without root. Not yet
-> measured on a live mounted filesystem (needs root). Follow-ups: delta-append index
-> saves instead of full rewrites, and optional fanotify for sub-commit freshness.
+> **Status (2026-12-17):** the `ffind` CLI is built and measured on live filesystems
+> (see `USAGE.md`). What exists:
+> - ext4: raw index with a jbd2 journal cursor plus sweep fallback.
+> - ZFS: raw pool reader (stripes, mirrors, RAID-Z, degraded) with a transaction-group
+>   cursor based on block birth txgs. This replaces the ZFS section below, which
+>   planned to use fanotify and `zfs diff`.
+> - An mmap'd on-disk database with an append-only change log, a commit nudge
+>   (`syncfs` on ext4, `zpool sync` on ZFS), and an optional `--watch` daemon that polls
+>   the journals. fanotify is not used anywhere.
+> - Streaming parallel output and a work-stealing walk fallback for other filesystems.
+> - Tests: `tests/oracle.sh`, `tests/e2e.sh` (no root) and `tests/zfs.sh` (root).
+>
+> Still open: reading the ZFS intent log for sub-txg freshness without `zpool sync`,
+> zstd/gzip/encrypted ZFS metadata, btrfs and XFS backends, a query socket so the
+> daemon can serve unprivileged users, and the GUI on top of the CLI.
 
 A Linux counterpart to voidtools **Everything**: instant filename search across every
 local filesystem. It gets its speed the way Everything does, by reading filesystem
