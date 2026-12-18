@@ -62,7 +62,7 @@ q 'c++/*/cstdio' > "$WORK/a"; f -path './*c++/*/cstdio' -not -path './*c++/*/*/c
 same "path glob (c++/*/cstdio)" "$WORK/a" "$WORK/b"
 # Headers every system has, so the test doesn't depend on what else is installed.
 q 'c++/**/cstdio' > "$WORK/a"; f -path '*c++/*' -name cstdio > "$WORK/b"; same "path glob with ** (c++/**/cstdio)" "$WORK/a" "$WORK/b"
-q 'real_include/**/types.h' > "$WORK/a"; f -path 'real_include/*' -name types.h > "$WORK/b"; same "path glob with ** from a directory (real_include/**/types.h)" "$WORK/a" "$WORK/b"
+q 'real_include/**/types.h' > "$WORK/a"; f -path './real_include/*' -name types.h > "$WORK/b"; same "path glob with ** from a directory (real_include/**/types.h)" "$WORK/a" "$WORK/b"
 ffind "$MP/real_include" | sed "s|^$MP/real_include/||" | sort > "$WORK/a"; (cd "$SRC/real_include" && ls -A) | sort > "$WORK/b"
 same "non-recursive path listing" "$WORK/a" "$WORK/b"
 q "$MP/deep" -r -t d -x d60 > "$WORK/a"; f -type d -name d60 > "$WORK/b"; same "path + -r + -t d + -x" "$WORK/a" "$WORK/b"
