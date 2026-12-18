@@ -38,8 +38,8 @@ sudo ffind passwd
 
 | You type | Meaning | Example match |
 |---|---|---|
-| `readme` | substring of the name | `README.md` (with `-a`), `old-readme.txt` |
-| `-x Makefile` | exact whole name | `Makefile` only |
+| `Makefile` | the whole name, as with `find -name` | `Makefile` only (`-a`: also `makefile`) |
+| `'*readme*'` | contains | `README.md` (with `-a`), `old-readme.txt` |
 | `'*.rs'`, `'IMG_????.jpg'`, `'[0-9]*'` | glob over the whole name | `main.rs` |
 | `'src/*.rs'` | path glob, contains `/`; matches a path suffix on component boundaries, and `*` stays inside one component | `/home/me/proj/src/main.rs` |
 | `'include/**/ssl.h'` | `**` spans any number of directories, including zero | `/usr/include/openssl/ssl.h` |
@@ -51,8 +51,9 @@ correctly (`-a 'ÜBER*'` matches `über.txt`). Quote globs so the shell doesn't 
 ## Options
 
 ```
--r  recurse below PATH         -a  ignore case          -x  exact name
--t  types: f d l b c p s       -l  long (type size mtime path)
+-r  recurse below PATH         -a  ignore case
+-t  type: file dir link        -l  long (type size mtime path)
+    (or f d l b c p s)
 -n  limit                      -s  sort by path         -c  count only
 -0  NUL-separated              -I  indexed filesystems only (don't walk the others)
 --size +1G | -10k | 4096       --mtime -15m | +30d (units s m h d w; default d)
@@ -69,9 +70,9 @@ Short flags combine: `-rat f`, `-ran 20`.
 ffind nginx.conf                    # where is it, on any disk
 ffind -a '*.pdf' -n 20              # first 20 PDFs, any case
 ffind /etc                          # list /etc (from the index, no readdir)
-ffind /etc host                     # names containing "host", directly in /etc
+ffind /etc '*host*'                 # names containing "host", directly in /etc
 ffind ~/src '*.rs' -r -c            # how many Rust files under ~/src
-vim "$(ffind -x -n1 Cargo.toml)"    # open the first exact match
+vim "$(ffind -n1 Cargo.toml)"       # open the first match
 ```
 
 ## Advanced use cases
@@ -79,8 +80,8 @@ vim "$(ffind -x -n1 Cargo.toml)"    # open the first exact match
 **Find all build junk taking up space**
 
 ```sh
-ffind -t d -x node_modules          # every node_modules directory
-ffind -t d -x target -l             # every Rust target/ dir
+ffind -t d node_modules             # every node_modules directory
+ffind -t d target -l                # every Rust target/ dir
 ffind --size +1G -l -s '*'          # every file over 1 GiB, sorted by path
 ffind -0 -t f '*.orig' | xargs -0 rm   # delete leftover merge files
 ```
@@ -99,8 +100,8 @@ ffind /var/log -r --mtime +30d '*.gz' -l   # old rotated logs
 ```sh
 ffind '/home/*/.ssh/id_*'           # every user's private SSH keys (as root)
 ffind -a '*.kdbx'                   # password databases
-ffind -x .env -l                    # stray .env files, with mtimes
-ffind -t f -x authorized_keys -l
+ffind .env -l                       # stray .env files, with mtimes
+ffind -t f authorized_keys -l
 ```
 
 **Code-base navigation**
@@ -108,7 +109,7 @@ ffind -t f -x authorized_keys -l
 ```sh
 ffind 'include/**/openssl/*.h'      # headers in any include tree
 ffind -s '*.desktop' | fzf          # pick a launcher entry interactively
-ffind ~/src -r -x Cargo.toml | xargs -n1 dirname   # every Rust workspace
+ffind ~/src -r Cargo.toml | xargs -n1 dirname   # every Rust workspace
 ffind -c '*.so'                     # how many shared libraries are installed
 ```
 
@@ -117,7 +118,7 @@ ffind -c '*.so'                     # how many shared libraries are installed
 ```sh
 ffind -0 '*.jpg' | xargs -0 exiftool -DateTimeOriginal
 ffind -t f '*.log' --size +100M -0 | xargs -0 du -h | sort -h
-ffind -x Dockerfile | while read -r f; do grep -l 'FROM alpine' "$f"; done
+ffind Dockerfile | while read -r f; do grep -l 'FROM alpine' "$f"; done
 ```
 
 **XFS, USB disks, /tmp and other non-indexed filesystems**
@@ -199,7 +200,7 @@ Typical numbers on a desktop with 4.8M files on two NVMe ext4 filesystems, 1.4M 
 | First index build, ext4 (4.8M files) | 6.5 s | - |
 | First index build, ZFS on SSDs (1.4M files) | 2.0 s | - |
 | First index build, ZFS RAID-Z2 on HDDs (0.8M files) | 47 s | - |
-| Name search, all five filesystems, warm (`ffind passwd`, 4125 hits) | 0.06-0.08 s | several seconds |
+| Name search, all five filesystems, warm (`ffind '*passwd*'`, 4125 hits) | 0.06-0.08 s | several seconds |
 | First index build, btrfs `/home` on NVMe (4.4M files, second machine) | 0.8 s | - |
 | ext4 catch-up after creating 50,000 files | 28 ms | - |
 | ZFS catch-up after a few changes | 3-6 ms (plus ~40 ms for the nudge) | - |

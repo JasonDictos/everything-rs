@@ -129,7 +129,10 @@ pub fn ffind_args(query: &str, match_case: bool, kind: &str) -> Vec<String> {
     }
     // After "--" nothing is an option: a query like "-x" is searched for, not obeyed.
     a.push("--".into());
-    a.push(query.to_string());
+    // On the command line a plain name is the whole file name, as with `find -name`.
+    // A search box that narrows as you type wants "contains" instead.
+    let plain = !query.contains(['*', '?', '[', '/']);
+    a.push(if plain { format!("*{query}*") } else { query.to_string() });
     a
 }
 
@@ -310,7 +313,9 @@ mod tests {
     fn queries_are_never_options() {
         let a = ffind_args("--rebuild", false, "f");
         let dd = a.iter().position(|x| x == "--").unwrap();
-        assert_eq!(&a[dd + 1..], ["--rebuild"]);
+        assert_eq!(&a[dd + 1..], ["*--rebuild*"]);
+        assert_eq!(ffind_args("*.pdf", false, "").last().unwrap(), "*.pdf");
+        assert_eq!(ffind_args("src/main.rs", false, "").last().unwrap(), "src/main.rs");
         assert!(a[..dd].contains(&"-a".to_string()) && a[..dd].contains(&"-t".to_string()));
         assert!(!ffind_args("x", true, "").contains(&"-a".to_string()));
     }

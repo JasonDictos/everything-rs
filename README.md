@@ -103,7 +103,7 @@ it, `ffind` still works, using the parallel walk.
 Tests, all compared against `find`:
 
 - `tests/oracle.sh`: the raw ext4 parser on 12 mkfs feature variants (no root needed).
-- `tests/e2e.sh`: 31 index, journal and sweep scenarios on ext4 images (no root needed).
+- `tests/e2e.sh`: 36 query, index, journal and sweep scenarios on ext4 images (no root needed).
 - `tests/daemon.sh`: 22 checks of the query socket as an ordinary user (needs root to
   start the daemon): filtering, the trusted group, Ctrl-C, concurrent clients.
 - `tests/btrfs.sh`: 26 checks on throwaway loop images (needs root and a kernel with

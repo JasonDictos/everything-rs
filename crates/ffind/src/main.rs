@@ -37,18 +37,20 @@ USAGE
   ffind [OPTIONS] <PATH> <NAME>     search in PATH (-r: and below)
 
 NAME
-  word          substring of the file name            readme      -> README.md (with -a)
+  name          the whole file name, as with          Makefile    -> Makefile only
+                find -name                            readme -a   -> README, ReadMe, ...
   glob          * ? [a-z] [!x] over the whole name    '*.rs'  'IMG_????.jpg'
+                                                      '*bobo*' for "contains bobo"
   path glob     contains '/': matched against the full path, on component boundaries;
                 * and ? stay inside one component, ** spans any depth
                 'src/*.rs'   'include/**/stdio.h'   '/home/*/.ssh/id_*'
-  A NAME with no wildcards is a substring; -x makes it the exact whole name.
+  Quote globs so the shell doesn't expand them.
 
 OPTIONS
   -r, --recursive      with PATH: descend into subdirectories (global search always does)
   -a, --ignore-case    case-insensitive (ASCII fast path, Unicode-aware for non-ASCII)
-  -x, --exact          plain NAME must equal the whole file name
-  -t, --type LIST      only these types: f d l b c p s (comma-separated: -t f,l)
+  -t, --type LIST      only these types: file, dir, link (or find's letters f d l b c p s;
+                       several: -t file,link). Default: every type
   -l, --long           type, size, mtime, path (stats each result)
       --size SPEC      +N bigger than, -N smaller than, N exactly; units k M G T (1024)
       --mtime SPEC     -N modified within, +N older than; units s m h d w (default d)
@@ -73,7 +75,7 @@ EXAMPLES
   ffind nginx.conf                         where is it, on any disk
   ffind -a '*.pdf' -n 20                   first 20 PDFs, any case
   ffind ~/src '*.rs' -r -c                 how many Rust files under ~/src
-  ffind / -r -t d -x node_modules          every node_modules dir
+  ffind / -r -t d node_modules             every node_modules dir
   ffind 'include/**/openssl/*.h'           headers in any include tree
   ffind '/home/*/.ssh/id_*'                every user's SSH keys
   ffind --size +1G -l '*'                  every file over 1 GiB, with sizes
@@ -82,7 +84,7 @@ EXAMPLES
   ffind . -r '*.log' --mtime +30d          old logs below the current dir
   ffind /etc                               list /etc (instant, from the index)
   ffind -I -a 'invoice*2025'               only the instant indexes, no walking
-  vim "$(ffind -x -n1 Cargo.toml)"         open the first exact match
+  vim "$(ffind -n1 Cargo.toml)"            open the first match
   ffind -s -t f '*.desktop' | fzf          pick one interactively
 
 HOW IT WORKS (no daemon)
@@ -159,7 +161,8 @@ fn parse_args(mut args: Vec<String>) -> Result<Cfg, String> {
         pattern: None,
         recursive: false,
         icase: false,
-        exact: false,
+        // Like `find -name`: a plain NAME is the whole file name.
+        exact: true,
         all_fs: true,
         no_index: false,
         rebuild: false,
@@ -220,9 +223,18 @@ fn parse_args(mut args: Vec<String>) -> Result<Cfg, String> {
                 cfg.sync_wait = (ms > 0).then(|| Duration::from_millis(ms));
             }
             "-t" | "--type" => {
-                for c in val(&a, &mut args)?.split(',').flat_map(|s| s.trim().chars()) {
-                    let t = ft::from_letter(c).ok_or(format!("unknown type '{c}' (use f d l b c p s)"))?;
-                    cfg.out.types |= 1 << t;
+                for word in val(&a, &mut args)?.split(',').map(str::trim) {
+                    // Words, or find's letters (which can be run together: -t fd).
+                    let letters = match word {
+                        "file" | "files" => "f",
+                        "dir" | "dirs" | "directory" | "directories" | "folder" | "folders" => "d",
+                        "link" | "links" | "symlink" | "symlinks" => "l",
+                        w => w,
+                    };
+                    for c in letters.chars() {
+                        let t = ft::from_letter(c).ok_or(format!("unknown type '{word}' (use file, dir, link, or the letters f d l b c p s)"))?;
+                        cfg.out.types |= 1 << t;
+                    }
                 }
             }
             "-n" | "--limit" => {
