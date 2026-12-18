@@ -42,7 +42,9 @@ ok()  { pass=$((pass+1)); [[ -n "${LIVE_VERBOSE:-}" ]] && echo "ok   $V: $1"; re
 bad() { echo "FAIL $V: $1"; fail=$((fail+1)); }
 
 devlist() { local IFS=:; echo "${DEVS[*]:-}"; }
-ff() { sudo env FFIND_ZFS_DEVS="$(devlist)" FFIND_CACHE_DIR="$CACHE" "$FF" --sync-wait 30000 "$@"; }
+# The test filesystems live on loop devices, which ffind only indexes when told to.
+export FFIND_INDEX_REMOVABLE=1
+ff() { sudo env FFIND_INDEX_REMOVABLE=1 FFIND_ZFS_DEVS="$(devlist)" FFIND_CACHE_DIR="$CACHE" "$FF" --sync-wait 30000 "$@"; }
 stats() { { ff --stats -c "$MNT" -r zzz_no_such_name_zzz 2>&1 >/dev/null || true; }; }
 mode() { stats | sed -n 's/^  catch-up [0-9.]* ms: \([^|]*\) |.*/\1/p' | head -1; }
 
@@ -121,7 +123,7 @@ has() { grep -qxF -- "$1" "$WORK/follow.out"; }
 follow_feed() {
   local f="$MNT/fw"
   : > "$WORK/follow.out"
-  sudo env FFIND_ZFS_DEVS="$(devlist)" FFIND_CACHE_DIR="$CACHE" "$FF" --sync-wait 30000 --watch 0.5 --follow "$MNT" > "$WORK/follow.out" 2> "$WORK/follow.err" &
+  sudo env FFIND_INDEX_REMOVABLE=1 FFIND_ZFS_DEVS="$(devlist)" FFIND_CACHE_DIR="$CACHE" "$FF" --sync-wait 30000 --watch 0.5 --follow "$MNT" > "$WORK/follow.out" 2> "$WORK/follow.err" &
   for _ in $(seq 100); do grep -q following "$WORK/follow.err" 2>/dev/null && break; sleep 0.1; done
   sleep 1
   mkdir "$f"; : > "$f/one"; mkdir "$f/d"; : > "$f/d/inner"
@@ -209,7 +211,7 @@ variant() {
     churn $((SEED * 1000 + 101)) 100
     check "after a torn change log"
   fi
-  sudo env FFIND_TEST_COMPACT=1 FFIND_ZFS_DEVS="$(devlist)" FFIND_CACHE_DIR="$CACHE" "$FF" --sync-wait 30000 -c "$MNT" -r zzz >/dev/null 2>&1
+  sudo env FFIND_INDEX_REMOVABLE=1 FFIND_TEST_COMPACT=1 FFIND_ZFS_DEVS="$(devlist)" FFIND_CACHE_DIR="$CACHE" "$FF" --sync-wait 30000 -c "$MNT" -r zzz >/dev/null 2>&1
   churn $((SEED * 1000 + 102)) 100
   check "after a forced compaction"
 

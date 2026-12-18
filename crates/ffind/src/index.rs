@@ -1600,3 +1600,107 @@ impl View {
         res
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            (self.next() % n as u64) as u32
+        }
+    }
+
+    const DIRS: u32 = 6;
+
+    fn meta(ino: u32, v: i64) -> Meta {
+        Meta { ino, gen: 0, mtime: v, ctime: v }
+    }
+    fn file(r: &mut Rng) -> Kid {
+        Kid { ino: 1000 + r.below(500), ftype: ft::REG, tag: r.below(8), name: format!("f{}", r.below(120)).into_bytes().into() }
+    }
+    fn listing(r: &mut Rng, n: u32) -> Vec<Kid> {
+        let mut seen = HashSet::new();
+        (0..n).map(|_| file(r)).filter(|k| seen.insert(k.name.clone())).collect()
+    }
+    /// Root (2) with directories 10.. in it, each holding some files.
+    fn base(r: &mut Rng) -> Snapshot {
+        let root: Vec<Kid> = (0..DIRS).map(|i| Kid { ino: 10 + i, ftype: ft::DIR, tag: 0, name: format!("d{i}").into_bytes().into() }).collect();
+        let lists: Vec<(Meta, Vec<Kid>)> = std::iter::once((meta(ROOT_INO, 1), root)).chain((0..DIRS).map(|i| (meta(10 + i, 1), listing(r, 80)))).collect();
+        let items = lists.iter().map(|(m, k)| (*m, Kids::Ov(k))).collect();
+        Snapshot::new(Base::owned(assemble(items), [7; 16], 1, State::default()))
+    }
+    /// Everything the snapshot lists, in a comparable form.
+    fn dump(s: &Snapshot) -> Vec<(u32, Vec<u8>, u32, u8, u32)> {
+        let mut v = Vec::new();
+        for d in std::iter::once(ROOT_INO).chain(10..10 + DIRS) {
+            if let Some(h) = s.dir(d) {
+                s.for_kids_tagged(h, |ino, t, name, tag| v.push((d, name.to_vec(), ino, t, tag)));
+            }
+        }
+        v.sort();
+        v
+    }
+    fn change(r: &mut Rng, s: &Snapshot, step: i64) -> Delta {
+        let mut d = Delta { st: State { txg: step as u64, ..Default::default() }, ..Default::default() };
+        let dir = 10 + r.below(DIRS);
+        match r.below(10) {
+            0 => d.removed.push(dir),
+            1 | 2 => d.dirs.push(OvDir { meta: meta(dir, step), kids: listing(r, 60) }),
+            _ => {
+                let mut names: Vec<Box<[u8]>> = Vec::new();
+                if let Some(h) = s.dir(dir) {
+                    s.for_kids(h, |_, _, n| names.push(n.into()));
+                }
+                let removed = names.into_iter().filter(|_| r.below(10) == 0).collect();
+                let n = r.below(6);
+                d.patches.push(DirPatch { meta: meta(dir, step), removed, added: listing(r, n) });
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn replaying_a_log_equals_applying_each_change() {
+        for seed in 1..=200u64 {
+            let mut live = base(&mut Rng(seed));
+            let mut restarted = base(&mut Rng(seed));
+            let mut r = Rng(seed ^ 0xabcdef);
+            let mut log = Vec::new();
+            for step in 1..60 {
+                let d = change(&mut r, &live, step);
+                let bytes = live.encode_delta(&d);
+                live.apply(d);
+                log.push(Delta::decode(&bytes).expect("our own record decodes"));
+            }
+            restarted.replay(log);
+            assert_eq!(dump(&live), dump(&restarted), "seed {seed}");
+            assert_eq!(live.st, restarted.st);
+        }
+    }
+
+    #[test]
+    fn damaged_records_are_rejected_not_fatal() {
+        let mut r = Rng(99);
+        let s = base(&mut r);
+        for step in 0..300 {
+            let d = change(&mut r, &s, step);
+            let bytes = s.encode_delta(&d);
+            assert!(Delta::decode(&bytes).is_some());
+            assert!(Delta::decode(&bytes[..r.below(bytes.len() as u32) as usize]).is_none(), "a cut-off record must not decode");
+            let mut bad = bytes.clone();
+            for _ in 0..4 {
+                let at = r.below(bad.len() as u32) as usize;
+                bad[at] = r.next() as u8;
+            }
+            let _ = Delta::decode(&bad); // the log's CRC catches these; decoding must just not panic
+        }
+    }
+}

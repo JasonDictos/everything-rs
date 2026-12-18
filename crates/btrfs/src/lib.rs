@@ -283,7 +283,7 @@ impl Subvolume {
                     })
                 })
                 .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(io::Error::other("directory reader panicked")))).collect()
         });
         for c in chunks {
             out.extend(c?);

@@ -4,6 +4,7 @@ description = "Read a mounted btrfs subvolume's directory tree through the tree-
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true

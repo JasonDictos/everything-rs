@@ -4,6 +4,7 @@ description = "Zero-dependency read-only OpenZFS on-disk parser: labels, uberblo
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true

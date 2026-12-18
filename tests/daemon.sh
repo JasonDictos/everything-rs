@@ -14,7 +14,9 @@ mkdir -p "$WORK"
 sudo -n true 2>/dev/null || { echo "skip: needs passwordless sudo" >&2; exit 0; }
 [[ $(id -u) -ne 0 ]] || { echo "skip: run as an ordinary user" >&2; exit 0; }
 
-export FFIND_SOCKET="$WORK/ffind-test.sock"
+# The socket and a copy of the client go where a second user can reach them too.
+PUB=$(mktemp -d /var/tmp/ffind_daemon_pub_XXXXXX); chmod 755 "$PUB"; install -m755 "$FF" "$PUB/ffind"
+export FFIND_SOCKET="$PUB/ffind-test.sock"
 SECRET=/var/tmp/ffind_daemon_test_$$
 pass=0; fail=0
 ok()  { echo "ok   $1"; pass=$((pass+1)); }
@@ -26,7 +28,7 @@ start() { # trusted group name
   for _ in $(seq 50); do [[ -S "$FFIND_SOCKET" ]] && "$FF" --status 2>/dev/null | grep -q "^daemon: serving" && return; sleep 0.1; done
   echo "daemon did not start"; cat "$WORK/daemon.log"; exit 1
 }
-trap 'stop; sudo rm -rf "$SECRET"; rm -f "$FFIND_SOCKET"' EXIT
+trap 'stop; sudo rm -rf "$SECRET"; sudo rm -rf "$PUB"' EXIT
 same() { # name, ffind command, find command
   if diff <(eval "$2" 2>/dev/null | sort) <(eval "$3" 2>/dev/null | sort) >/dev/null; then ok "$1"; else bad "$1"; diff <(eval "$2" 2>/dev/null | sort) <(eval "$3" 2>/dev/null | sort) | head -4; fi
 }
@@ -46,6 +48,25 @@ same "relative path"                     "cd /usr/share && $FF ./doc -t d '*'" "
 
 touch ~/zz_daemon_fresh_$$; [[ "$("$FF" -c zz_daemon_fresh_$$)" == 1 ]] && ok "new file found at once" || bad "new file not found"
 rm ~/zz_daemon_fresh_$$;    [[ "$("$FF" -c zz_daemon_fresh_$$ 2>/dev/null)" == 0 ]] && ok "deleted file gone at once" || bad "deleted file still listed"
+
+# Freshness must hold while other searches are asking for commits too.
+miss=0
+(for _ in $(seq 60); do "$FF" -c zz_none >/dev/null 2>&1; done) & bg=$!
+for i in $(seq 12); do
+  f=~/zz_daemon_busy_$$_$i; touch "$f"
+  [[ "$("$FF" --sync-wait 5000 -c "${f##*/}" 2>/dev/null)" == 1 ]] || miss=$((miss+1)); rm -f "$f"
+done
+kill $bg 2>/dev/null; wait $bg 2>/dev/null
+[[ $miss -eq 0 ]] && ok "new files found while others search (12 of 12)" || bad "missed $miss of 12 new files while others search"
+
+# Clients that never read their output hold one user's workers. Another user must still
+# be served (root doesn't count: it searches without the daemon).
+for _ in $(seq 12); do "$FF" '*' 2>/dev/null | sleep 6 & done; sleep 0.5
+t=$(date +%s%N)
+out=$({ sudo -u nobody env FFIND_SOCKET="$FFIND_SOCKET" "$PUB/ffind" --stats -c zz_none 2>&1 || true; })
+el=$(( ($(date +%s%N)-t)/1000000 ))
+[[ "$out" == *"answered for uid $(id -u nobody)"* && $el -lt 4000 ]] && ok "one user's stalled clients don't block another user ($el ms)" || bad "second user waited $el ms or wasn't served: $(tail -2 <<<"$out")"
+wait
 
 "$FF" '*' 2>/dev/null | head -3 >/dev/null; [[ ${PIPESTATUS[0]} -le 1 ]] && ok "closed pipe ends cleanly" || bad "closed pipe: exit ${PIPESTATUS[0]}"
 "$FF" --status | head -2 | grep -q "^daemon: serving" && ok "--status through the daemon" || bad "--status"
@@ -73,8 +94,11 @@ start "$(id -gn)"
 [[ "$("$FF" -c -x passwd)" == "$(sudo "$FF" -c -x passwd)" ]] && ok "trusted member == root" || bad "trusted member != root"
 
 start ""
-[[ "$("$FF" -c zz_daemon_secret)" == 1 ]] && ok "default (no group set): everyone sees every name" || bad "default mode hides names"
-[[ "$("$FF" -c -x passwd)" == "$(sudo "$FF" -c -x passwd)" ]] && ok "default: user == root" || bad "default: user != root"
+[[ "$("$FF" -c zz_daemon_secret 2>/dev/null)" == 0 ]] && ok "default (FFIND_GROUP unset): filtered" || bad "default mode shows other users' names"
+
+start "*"
+[[ "$("$FF" -c zz_daemon_secret)" == 1 ]] && ok "FFIND_GROUP=*: everyone sees every name" || bad "FFIND_GROUP=* hides names"
+[[ "$("$FF" -c -x passwd)" == "$(sudo "$FF" -c -x passwd)" ]] && ok "FFIND_GROUP=*: user == root" || bad "FFIND_GROUP=*: user != root"
 
 stop
 "$FF" -c /etc -x passwd 2>/dev/null | grep -qx 1 && ok "no daemon: falls back to walking" || bad "no daemon: fallback failed"

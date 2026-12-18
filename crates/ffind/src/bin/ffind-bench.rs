@@ -43,7 +43,7 @@ fn main() {
         stack.push((r.clone(), ino));
     }
     dirs.push((meta(ROOT_INO), root_kids));
-    let skip: HashSet<&str> = ["/proc", "/sys", "/dev", "/run", "/tmp", "/snap", "/SsdArray", "/PlatterArray"].into();
+    let skip: HashSet<&str> = ["/proc", "/sys", "/dev", "/run", "/tmp", "/snap"].into();
     while let Some((p, ino)) = stack.pop() {
         let mut kids = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&p) {

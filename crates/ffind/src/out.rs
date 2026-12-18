@@ -97,6 +97,10 @@ pub struct OutOpts {
     /// Compared against "seconds ago": `Lt(3600)` = modified within the last hour.
     pub age: Option<Cmp>,
     pub now: i64,
+    /// Output goes to a terminal: show control characters in names as `\n`, `\t` or
+    /// `\xNN` instead of sending them (a crafted file name could otherwise drive the
+    /// terminal of whoever runs the search).
+    pub escape: bool,
 }
 
 impl OutOpts {
@@ -304,7 +308,21 @@ impl<'a> Batch<'a> {
             // Fixed width even without stat data: the app and --sort rely on it.
             let _ = write!(self.buf, "{} {:>6} {:>16} ", ft::letter(t), size, mtime);
         }
-        self.buf.extend_from_slice(path);
+        if o.escape && path.iter().any(|&b| b < 0x20 || b == 0x7f) {
+            for &b in path {
+                match b {
+                    b'\n' => self.buf.extend_from_slice(b"\\n"),
+                    b'\t' => self.buf.extend_from_slice(b"\\t"),
+                    b'\r' => self.buf.extend_from_slice(b"\\r"),
+                    0..0x20 | 0x7f => {
+                        let _ = write!(self.buf, "\\x{b:02x}");
+                    }
+                    _ => self.buf.push(b),
+                }
+            }
+        } else {
+            self.buf.extend_from_slice(path);
+        }
         self.buf.push(o.term);
         if self.buf.len() >= 32 << 10 {
             self.flush();

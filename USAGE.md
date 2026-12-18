@@ -24,7 +24,8 @@ git clone https://github.com/JasonDictos/ffind-rs && cd ffind-rs
 ```
 
 The installer needs a Rust toolchain ([rustup.rs](https://rustup.rs)). On a system with
-an older toolchain, `cargo install --path crates/ffind` works too.
+an older toolchain (before Rust 1.89), update it or use `./install.sh --prebuilt FILE`
+with a binary built elsewhere.
 
 First run as root builds the index (about 1–2 s per million files); every run after
 that reads it and catches up from the journal in milliseconds:
@@ -43,7 +44,7 @@ sudo ffind passwd
 | `'*.rs'`, `'IMG_????.jpg'`, `'[0-9]*'` | glob over the whole name | `main.rs` |
 | `'src/*.rs'` | path glob, contains `/`; matches a path suffix on component boundaries, and `*` stays inside one component | `/home/me/proj/src/main.rs` |
 | `'include/**/ssl.h'` | `**` spans any number of directories, including zero | `/usr/include/openssl/ssl.h` |
-| `'/home/*/.ssh/id_*'` | leading `/` anchors the pattern to the absolute path | `/home/alice/.ssh/id_ed25519` |
+| `'/etc/*/*.conf'` | leading `/` anchors the pattern to the absolute path | `/etc/nginx/nginx.conf` |
 
 Use `-a` for case-insensitive matching. ASCII uses a fast path; Unicode names are folded
 correctly (`-a 'ÜBER*'` matches `über.txt`). Quote globs so the shell doesn't expand them.
@@ -98,7 +99,6 @@ ffind /var/log -r --mtime +30d '*.gz' -l   # old rotated logs
 **Audit sensitive files**
 
 ```sh
-ffind '/home/*/.ssh/id_*'           # every user's private SSH keys (as root)
 ffind -a '*.kdbx'                   # password databases
 ffind .env -l                       # stray .env files, with mtimes
 ffind -t f authorized_keys -l
@@ -150,9 +150,11 @@ ffind /mnt/nfs -r '*.iso'           # a path on any filesystem is walked
   grows past 1/8 of the base. A torn tail from a crash is ignored.
 - Databases live in `/var/cache/ffind/` (root, mode 0600) or `~/.cache/ffind/`.
 - **Commit nudge:** ext4 only writes its journal every 5 s. To see files created a moment
-  ago, `ffind` starts a detached `syncfs()` before searching and waits up to 100 ms for it
-  (`--sync-wait MS`, or `--no-sync` to skip). Without it, changes appear after the next
-  commit.
+  ago, `ffind` asks each filesystem to commit before searching and waits up to 100 ms
+  (`--sync-wait MS`, or `--no-sync` to skip). If the commit takes longer, the search uses
+  the last committed state, and changes appear after the next commit. Through the
+  daemon, commits are grouped: one runs at a time per filesystem, and searches that
+  arrive meanwhile share the next. The tray app doesn't ask at all.
 - **Journal wrapped or untrusted cursor:** if more was written than the journal holds
   since the last run, or the filesystem was checked or resized, `ffind` instead re-checks
   every directory inode's mtime/ctime (a "sweep", about 1 s) and continues from there.
@@ -208,7 +210,7 @@ Typical numbers on a desktop with 4.8M files on two NVMe ext4 filesystems, 1.4M 
 | First index build, ext4 (4.8M files) | 6.5 s | - |
 | First index build, ZFS on SSDs (1.4M files) | 2.0 s | - |
 | First index build, ZFS RAID-Z2 on HDDs (0.8M files) | 47 s | - |
-| Name search, all five filesystems, warm (`ffind '*passwd*'`, 4125 hits) | 0.06-0.08 s | several seconds |
+| Name search, all five filesystems, warm (`ffind '*passwd*'`, 4125 hits) | 0.06-0.08 s | not measured |
 | First index build, btrfs `/home` on NVMe (4.4M files, second machine) | 0.8 s | - |
 | ext4 catch-up after creating 50,000 files | 28 ms | - |
 | ZFS catch-up after a few changes | 3-6 ms (plus ~40 ms for the nudge) | - |
@@ -226,6 +228,9 @@ Typical numbers on a desktop with 4.8M files on two NVMe ext4 filesystems, 1.4M 
 
 It compares the index before and after each poll (every second, `--watch SECS` to
 change it), so a file that is created and deleted between two polls never appears.
+It doesn't force commits, so a change shows up once the filesystem commits it by itself
+(seconds on ext4 and ZFS, up to the `commit=` interval on btrfs); `--sync-wait MS`
+makes each poll force one.
 A rename is reported as one line when the inode is known to be older than the poll
 (ext4 and ZFS reuse inode numbers); on 128-byte ext inodes, which have no creation
 time, it shows as a deletion and a creation.
@@ -245,8 +250,9 @@ Who sees what through the daemon:
 
 | Caller | Results |
 |---|---|
-| Default | Every local user sees every name in the index, like Everything's service on Windows |
-| With `FFIND_GROUP=name` set for the daemon | Members of that group (and root) see everything. Anyone else sees only what they could have listed themselves: every directory from the search root down must be readable to them |
+| Default | Each user sees only what they could have listed themselves: every directory from the search root down must be readable to them. Root sees everything |
+| `FFIND_GROUP=name` set for the daemon | Members of that group see every name in the index, like Everything's service on Windows; everyone else as above |
+| `FFIND_GROUP=*` | Every local user sees every name. Only sensible on a single-user machine |
 
 The daemon keeps every index loaded in memory. Each query runs in a worker process
 forked from it, so the worker starts with the indexes already there: nothing to reopen
@@ -254,9 +260,8 @@ and no log to replay. It tops them up with whatever changed since the daemon's l
 poll (after the commit nudge; `--no-sync` skips that and is faster), then switches to
 the calling user for good, before it looks at the arguments. So `stat` details
 (`-l`, `--size`, `--mtime`) and walks of non-indexed filesystems are always limited to
-what that user can reach. ffind is an admin tool that indexes the whole system, so on a
-shared machine where file names are sensitive, set `FFIND_GROUP` (see
-`contrib/ffind.service`) or don't run the daemon.
+what that user can reach, whatever `FFIND_GROUP` says. Set it in the unit file (see
+`contrib/ffind.service`) and restart the service.
 
 ```sh
 ./install.sh --service           # installs contrib/ffind.service (polls every 2 s)
@@ -302,6 +307,13 @@ tests/live.sh btrfs
 LIVE_SEED=7 LIVE_ONLY=raidz1 tests/live.sh zfs    # reproduce one variant with a seed
 tests/zfs.sh; tests/btrfs.sh; tests/daemon.sh     # scenario suites (root)
 ```
+
+### Removable disks and images
+
+Filesystems on USB disks, removable media, loop devices and network block devices are
+walked, not indexed: their metadata may have been crafted by whoever made them, and the
+index readers run as root. Set `FFIND_INDEX_REMOVABLE=1` (for the daemon, in its unit
+file) to index them anyway.
 
 ### Permissions
 

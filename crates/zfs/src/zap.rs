@@ -151,3 +151,45 @@ pub fn lookup(pool: &Pool, dn: &Dnode, name: &str) -> Result<Option<u64>> {
     })?;
     Ok(found)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+    }
+
+    /// ZAP blocks come off disk: whatever they hold, listing them must not panic.
+    #[test]
+    fn random_zap_blocks_never_panic() {
+        let mut r = Rng(0x5eed_00a1);
+        for round in 0..20_000 {
+            let bs = [512usize, 4096, 16384, 131072][round % 4];
+            let mut b: Vec<u8> = (0..bs).map(|_| r.next() as u8).collect();
+            match round % 3 {
+                0 => b[..8].copy_from_slice(&ZBT_MICRO.to_le_bytes()),
+                1 => {
+                    b[..8].copy_from_slice(&ZBT_LEAF.to_le_bytes());
+                    b[24..28].copy_from_slice(&LEAF_MAGIC.to_le_bytes());
+                    // Chunk headers that look like entries, chaining to random chunks.
+                    for i in 0..64 {
+                        let at = 48 + bs / 16 + (r.next() as usize % (bs / 2));
+                        if at + 24 < bs {
+                            b[at] = if i % 2 == 0 { CHUNK_ENTRY } else { 251 };
+                        }
+                    }
+                }
+                _ => {}
+            }
+            micro(&b, &mut |n, _| assert!(n.len() <= 50));
+            leaf(&b, &mut |n, _| assert!(n.len() <= u16::MAX as usize));
+        }
+    }
+}

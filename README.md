@@ -1,11 +1,14 @@
 # ffind: fast find for Linux (ext4, ZFS and btrfs)
 
-**`ffind` is a blazing-fast file search CLI for Linux, written in Rust.** It's a `find`, `locate`,
-`mlocate` and `plocate` alternative that works like [voidtools Everything](https://www.voidtools.com/)
+**`ffind` is a file-name search CLI for Linux, written in Rust.** It's an alternative to `find`,
+`locate` and `plocate` that works like [voidtools Everything](https://www.voidtools.com/)
 on Windows. Instead of the NTFS MFT and USN journal, it reads **ext4, ZFS and btrfs metadata
 directly** and keeps an on-disk index current by following each filesystem's own change
 record: the **ext4 (jbd2) journal**, **ZFS transaction groups** and **btrfs transaction ids**.
-You need no `updatedb` cron job and no inotify watches, and results are never stale.
+You need no `updatedb` cron job and no inotify watches. Before searching, ffind asks each
+filesystem to commit (waiting at most 100 ms), so results normally include changes made a
+moment ago. If the commit takes longer, the search uses the last committed state, which
+can be a few seconds old (`--stats` shows when that happens).
 
 ```sh
 ffind nginx.conf                 # where is it, on any disk
@@ -20,13 +23,17 @@ ffind --mtime -15m -t f '*'      # files changed in the last 15 minutes
 
 | | `ffind` | `find` | `locate` / `plocate` | `fd` |
 |---|---|---|---|---|
-| Name search over 7M files on 5 filesystems | **0.06 s** | several seconds | fast | walks the tree |
-| Sees files created a moment ago | **yes** (journal cursor + commit nudge) | yes | no (until `updatedb`) | yes |
+| How it searches | an index | walks the tree | an index | walks the tree |
+| Sees files created a moment ago | usually (see above) | yes | no (until `updatedb`) | yes |
 | Background service | optional root daemon with a socket, so users search without sudo | none | `updatedb` cron | none |
 | Works on any filesystem | yes (parallel walk fallback) | yes | yes | yes |
 
-Measured on a desktop with two NVMe ext4 filesystems (4.8M files), an 8-SSD ZFS stripe
-(1.4M files) and a degraded RAID-Z2 pool of hard drives (0.8M files). First index builds
+If `updatedb` on a timer is fresh enough for you, plocate is simpler and well proven.
+ffind is for when you want an index and current results. There is no benchmark against
+plocate or fd here yet; `find` and ffind's own walker are the only comparisons made.
+
+First builds, on a desktop with two NVMe ext4 filesystems (4.8M files), an 8-SSD ZFS stripe
+(1.4M files) and a degraded RAID-Z2 pool of hard drives (0.8M files),
 took 6.5 s (ext4), 2 s (SSD pool) and 47 s (HDD pool). After that a catch-up takes
 milliseconds. On a second machine, a btrfs `/home` with 4.4M files indexed in 0.8 s. See [USAGE.md](USAGE.md#how-it-works).
 
@@ -35,7 +42,7 @@ milliseconds. On a second machine, a btrfs `/home` with 4.4M files indexed in 0.
 - **Raw ext4 indexing**: parallel, bitmap-guided reads of inode tables and directory
   blocks (extents, htree, inline data, `metadata_csum` verified). ext2 and ext3 work too.
 - **ext4 journal cursor**: each run resumes from the last jbd2 transaction it saw and
-  re-reads only the directories that changed.
+  re-parses only the directory blocks that were logged.
 - **Raw ZFS indexing**: reads the pool's devices directly: labels, uberblocks, block
   pointers, dnodes and ZAP directories, with fletcher4/SHA-256 verification and LZ4
   decompression. Stripes, mirrors and RAID-Z1/2/3 work, including degraded RAID-Z
@@ -51,20 +58,20 @@ milliseconds. On a second machine, a btrfs `/home` with 4.4M files indexed in 0.
   compacted automatically.
 - **Optional daemon** (`ffind --watch`, or `./install.sh --service`): keeps the indexes
   loaded in memory and current, and answers searches from any user over a Unix socket,
-  with every name visible, like Everything's service on Windows. It can be limited to
-  one group.
+  each user seeing only what they could list themselves (or, opted in, every name for
+  one group, like Everything's service on Windows).
 - **Tray app** (`ffind-tray`, Qt 6/QML via cxx-qt): a search-as-you-type box in the
   system tray, with open, show-in-folder and copy-path actions.
-- **Globs and path globs**: `*.rs`, `IMG_????.jpg`, `src/**/*.h`, `/home/*/.ssh/id_*`, plus
+- **Globs and path globs**: `*.rs`, `IMG_????.jpg`, `src/**/*.h`, `/etc/*/*.conf`, plus
   `-a` for case-insensitive and Unicode-aware matching.
 - **find-style filters**: type (`-t f d l`), size, mtime, exact name, limit, sort,
   NUL-separated output for `xargs -0`.
 - **Streaming, parallel output** from every filesystem at once.
 - **Everything else is still searched** (XFS, FAT, /tmp): a work-stealing
-  parallel `getdents` walker, typically 5-15x faster than `find`.
-- **An admin tool**: it indexes the whole system. The database is root-only (mode 0600).
-  Without the daemon, non-root users only get what they can walk themselves. With it,
-  set `FFIND_GROUP` to filter results for users outside a group.
+  parallel `getdents` walker.
+- **Multi-user safe by default**: the database is root-only (mode 0600), and through
+  the daemon each user sees only what they could list themselves. `FFIND_GROUP` can
+  let one group see every name, Everything-style.
 - **Small**: pure Rust with 3 dependencies (`libc`, `memchr`, `memmap2`). The `ext4` and
   `zfs` parser crates have none beyond `libc`.
 
@@ -113,9 +120,12 @@ Tests, all compared against `find`, and all run by CI on every push:
   change log, forced compaction, a wrapping ext4 journal, and searches running while
   the tree changes. Needs root. A failure prints the seed that reproduces it.
 
+- `cargo test`: includes randomized tests that feed corrupt input to the ext4 and ZFS
+  parsers, and read 450 randomly corrupted ext4 images end to end (no root needed).
+- `tests/bench.sh`: search benchmark against find, fd and plocate, using hyperfine.
 - `tests/oracle.sh`: the raw ext4 parser on 12 mkfs feature variants (no root needed).
-- `tests/e2e.sh`: 37 query, index, journal and sweep scenarios on ext4 images (no root needed).
-- `tests/daemon.sh`: 22 checks of the query socket as an ordinary user (needs root to
+- `tests/e2e.sh`: 38 query, index, journal and sweep scenarios on ext4 images (no root needed).
+- `tests/daemon.sh`: 25 checks of the query socket as an ordinary user (needs root to
   start the daemon): filtering, the trusted group, Ctrl-C, concurrent clients.
 - `tests/btrfs.sh`: 28 checks on throwaway loop images (needs root and a kernel with
   btrfs): RAID1, nested subvolumes, snapshots, a subvolume mounted on its own, renames,

@@ -22,6 +22,9 @@ pub struct MapStats {
 
 const EXT_MAGIC: u16 = 0xF30A;
 const MAX_DEPTH: u16 = 5;
+/// Most extent-tree blocks one inode may make us read. A real directory needs a handful;
+/// this only stops crafted trees (e.g. many index entries pointing at one subtree).
+const MAX_TREE_BLOCKS: usize = 1 << 16;
 
 /// Walks an extent tree rooted in `i_block`. Uninitialised extents are skipped: they
 /// read as zeros and hold no directory entries.
@@ -32,7 +35,8 @@ pub fn map_extents(
     out: &mut Vec<Run>,
     st: &mut MapStats,
 ) -> Result<()> {
-    walk_node(fs, i_block, MAX_DEPTH + 1, ino_seed, out, st)
+    let mut seen = std::collections::HashSet::new();
+    walk_node(fs, i_block, MAX_DEPTH + 1, ino_seed, out, st, &mut seen)
 }
 
 fn walk_node(
@@ -42,6 +46,7 @@ fn walk_node(
     seed: Option<u32>,
     out: &mut Vec<Run>,
     st: &mut MapStats,
+    seen: &mut std::collections::HashSet<u64>,
 ) -> Result<()> {
     if node.len() < 12 || le16(node, 0) != EXT_MAGIC {
         return Err(Error::Corrupt("bad extent header magic".into()));
@@ -67,15 +72,27 @@ fn walk_node(
             out.push(Run { lblk, pblk, len: raw_len });
         } else {
             let leaf = ((le16(e, 8) as u64) << 32) | le32(e, 4) as u64;
-            let blk = fs.read_block(leaf)?;
+            // Each tree block is visited once: a tree is not a graph.
+            if !seen.insert(leaf) || seen.len() > MAX_TREE_BLOCKS {
+                return Err(Error::Corrupt("extent tree revisits a block or is implausibly large".into()));
+            }
+            let csum_ok = |blk: &[u8]| -> bool {
+                let Some(seed) = seed else { return true };
+                let tail = 12 + le16(blk, 4) as usize * 12;
+                tail + 4 > blk.len() || crc32c(seed, &blk[..tail]) == le32(blk, tail)
+            };
+            let mut blk = fs.read_block(leaf)?;
             st.extent_blocks += 1;
-            if let Some(seed) = seed {
-                let tail = 12 + le16(&blk, 4) as usize * 12;
-                if tail + 4 <= blk.len() && crc32c(seed, &blk[..tail]) != le32(&blk, tail) {
+            if !csum_ok(&blk) {
+                // Possibly caught mid-update: read once more, then give up on it (the
+                // caller then lists the directory through the mount instead).
+                blk = fs.read_block(leaf)?;
+                if !csum_ok(&blk) {
                     st.extent_csum_bad += 1;
+                    return Err(Error::Corrupt("extent block fails its checksum".into()));
                 }
             }
-            walk_node(fs, &blk, depth, seed, out, st)?;
+            walk_node(fs, &blk, depth, seed, out, st, seen)?;
         }
     }
     Ok(())

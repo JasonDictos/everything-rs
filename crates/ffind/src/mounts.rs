@@ -158,6 +158,41 @@ pub fn below<'a>(mounts: &'a [Mount], path: &Path) -> Vec<&'a Mount> {
     mounts.iter().filter(|m| m.point != path && is_under(&m.point, path)).collect()
 }
 
+/// True for a device whose contents an ordinary user may control: removable media, USB
+/// disks, loop devices (disk images) and network block devices. The indexers parse such
+/// metadata as root, so they leave these alone: they are walked instead, unless
+/// `FFIND_INDEX_REMOVABLE=1` says the admin trusts them.
+pub fn user_controlled(m: &Mount) -> bool {
+    if std::env::var_os("FFIND_INDEX_REMOVABLE").is_some_and(|v| v == "1") {
+        return false;
+    }
+    // btrfs reports an anonymous device number: look at the source device instead.
+    let (maj, min) = if m.source.starts_with("/dev/") {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::metadata(&m.source) {
+            Ok(md) => {
+                let r = md.rdev();
+                (libc::major(r), libc::minor(r))
+            }
+            Err(_) => return true,
+        }
+    } else {
+        m.dev
+    };
+    // loop, nbd
+    if maj == 7 || maj == 43 {
+        return true;
+    }
+    let sys = PathBuf::from(format!("/sys/dev/block/{maj}:{min}"));
+    let Ok(real) = std::fs::canonicalize(&sys) else { return false };
+    if real.components().any(|c| c.as_os_str().to_string_lossy().starts_with("usb")) {
+        return true;
+    }
+    // A partition's "removable" flag lives on its disk.
+    let flag = |p: &Path| std::fs::read_to_string(p.join("removable")).ok().map(|v| v.trim() == "1");
+    flag(&real).or_else(|| real.parent().and_then(flag)).unwrap_or(false)
+}
+
 /// The block device node for a mount (`/dev/block/MAJ:MIN`, else the source).
 pub fn device_path(m: &Mount) -> PathBuf {
     let p = PathBuf::from(format!("/dev/block/{}:{}", m.dev.0, m.dev.1));

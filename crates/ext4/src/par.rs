@@ -283,7 +283,7 @@ fn read_inode_blocks_inner(
                 })
             })
             .collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
+        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error::Corrupt("inode reader panicked".into())))).collect()
     });
     let mut out = Vec::new();
     for p in parts {

@@ -148,6 +148,33 @@ fn zle(src: &[u8], lsize: usize) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Compressed blocks come off disk: any input must give an error or exactly
+    /// `lsize` bytes, never a panic or a larger allocation.
+    #[test]
+    fn random_compressed_blocks_never_panic() {
+        let mut s = 0x5eed_00c1u64;
+        let mut next = || {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            s.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        for round in 0..30_000 {
+            let n = 1 + (next() as usize % 2048);
+            let mut src: Vec<u8> = (0..n).map(|_| next() as u8).collect();
+            if round % 2 == 0 && n >= 4 {
+                // A believable lz4 length prefix.
+                src[..4].copy_from_slice(&((next() as u32) % (n as u32)).to_be_bytes());
+            }
+            let lsize = 512 * (1 + next() as usize % 256);
+            for comp in [OFF, LZJB, EMPTY, ZLE, LZ4, ZSTD, 7, 99] {
+                if let Ok(out) = decompress(comp, &src, lsize) {
+                    assert_eq!(out.len(), lsize, "compression {comp}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn lz4_roundtrip_known() {
         // "aaaaaaaaaaaaaaaaaaaa" (20 x 'a'): token 0x1f? literal 1, match 19 => 15+4, ext 0

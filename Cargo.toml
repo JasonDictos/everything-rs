@@ -8,6 +8,7 @@ default-members = ["crates/ext4", "crates/ext4scan", "crates/zfs", "crates/zfssc
 edition = "2021"
 version = "0.1.0"
 license = "MIT"
+rust-version = "1.89"
 authors = ["Jason Dictos"]
 repository = "https://github.com/JasonDictos/ffind-rs"
 homepage = "https://github.com/JasonDictos/ffind-rs"

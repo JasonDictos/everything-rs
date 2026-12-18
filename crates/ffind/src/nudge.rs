@@ -51,6 +51,92 @@ unsafe fn commit(path: &std::ffi::CStr, pool: Option<&std::ffi::CStr>, btrfs: bo
     }
 }
 
+/// The helper's loop. Commits are grouped: there is never more than one running per
+/// filesystem, and requests that arrive meanwhile all share the next one. (They can't
+/// share the running one: it may have started before the change the caller wants to
+/// see.) So however many searches ask, commits don't pile up.
+fn serve_commits(listener: std::os::unix::net::UnixListener) -> ! {
+    use std::io::{Read, Write};
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::os::unix::net::UnixStream;
+    struct Target {
+        /// Becomes readable (end of file) when the running commit is done.
+        done: std::fs::File,
+        waiting: Vec<UnixStream>,
+        next: Vec<UnixStream>,
+    }
+    fn start(req: &[u8], listener: &std::os::unix::net::UnixListener) -> Option<std::fs::File> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: plain syscalls in a single-threaded process; the child commits and exits.
+        unsafe {
+            if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+                return None;
+            }
+            let pid = libc::fork();
+            if pid == 0 {
+                libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+                libc::close(listener.as_raw_fd());
+                if let Some((&kind, arg)) = req.split_first() {
+                    if let Ok(arg) = CString::new(arg.to_vec()) {
+                        commit(&arg, (kind == b'z').then_some(&*arg), kind == b'b');
+                    }
+                }
+                libc::_exit(0);
+            }
+            libc::close(fds[1]);
+            let done = std::fs::File::from_raw_fd(fds[0]);
+            (pid > 0).then_some(done)
+        }
+    }
+    fn answer(conns: Vec<UnixStream>) {
+        for mut c in conns {
+            let _ = c.write_all(&[1]);
+        }
+    }
+    let mut targets: std::collections::HashMap<Vec<u8>, Target> = std::collections::HashMap::new();
+    loop {
+        let keys: Vec<Vec<u8>> = targets.keys().cloned().collect();
+        let mut pfds = vec![libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        pfds.extend(keys.iter().map(|k| libc::pollfd { fd: targets[k].done.as_raw_fd(), events: libc::POLLIN, revents: 0 }));
+        // SAFETY: a valid array of our own descriptors.
+        if unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) } <= 0 {
+            continue;
+        }
+        for (k, p) in keys.iter().zip(&pfds[1..]) {
+            if p.revents == 0 {
+                continue;
+            }
+            let Some(t) = targets.remove(k) else { continue };
+            answer(t.waiting);
+            if !t.next.is_empty() {
+                match start(k, &listener) {
+                    Some(done) => {
+                        targets.insert(k.clone(), Target { done, waiting: t.next, next: Vec::new() });
+                    }
+                    None => answer(t.next),
+                }
+            }
+        }
+        if pfds[0].revents == 0 {
+            continue;
+        }
+        let Ok((mut c, _)) = listener.accept() else { continue };
+        // Only root (the daemon's workers) can connect: the socket is 0600.
+        let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut req = Vec::new();
+        let _ = (&mut c).take(4096).read_to_end(&mut req);
+        match targets.get_mut(&req) {
+            Some(t) => t.next.push(c),
+            None => match start(&req, &listener) {
+                Some(done) => {
+                    targets.insert(req, Target { done, waiting: vec![c], next: Vec::new() });
+                }
+                None => answer(vec![c]),
+            },
+        }
+    }
+}
+
 pub struct Nudge {
     fd: libc::c_int,
     started: Instant,
@@ -143,7 +229,6 @@ impl Nudge {
     /// `sock`, one forked child per request. Call it early, while this process is still
     /// small, and before any thread exists. The helper exits when this process does.
     pub fn start_helper(sock: &Path) -> std::io::Result<()> {
-        use std::io::{Read, Write};
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::remove_file(sock);
         let listener = std::os::unix::net::UnixListener::bind(sock)?;
@@ -155,27 +240,7 @@ impl Nudge {
                     libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0);
                     // Request children are reaped by the kernel.
                     libc::signal(libc::SIGCHLD, libc::SIG_IGN);
-                    for conn in listener.incoming() {
-                        let Ok(mut c) = conn else { continue };
-                        if libc::fork() == 0 {
-                            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
-                            let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
-                            let mut req = Vec::new();
-                            let _ = c.read_to_end(&mut req);
-                            if let Some((&kind, arg)) = req.split_first() {
-                                if let Ok(arg) = CString::new(arg.to_vec()) {
-                                    match kind {
-                                        b'z' => commit(&arg, Some(&arg), false),
-                                        b'b' => commit(&arg, None, true),
-                                        _ => commit(&arg, None, false),
-                                    }
-                                }
-                            }
-                            let _ = c.write_all(&[1]);
-                            libc::_exit(0);
-                        }
-                    }
-                    libc::_exit(0);
+                    serve_commits(listener)
                 }
                 pid if pid > 0 => {
                     let _ = HELPER.set(sock.to_path_buf());

@@ -85,8 +85,26 @@ if [[ $setcap -eq 1 ]]; then
     echo "granted cap_dac_read_search to $dest"
 fi
 
+# Root will run this binary: refuse unless only root can replace it. (With --user, say,
+# any program running as you could otherwise swap in its own binary and become root.)
+root_only() {
+    local p="$1"
+    while :; do
+        [[ -e "$p" ]] || return 1
+        [[ "$(stat -c %u "$p")" == 0 ]] || { echo "$p is not owned by root" >&2; return 1; }
+        (( 0$(stat -c %a "$p") & 022 )) && { echo "$p is writable by others than root" >&2; return 1; }
+        [[ "$p" == / ]] && return 0
+        p="$(dirname "$p")"
+    done
+}
+
 if [[ $service -eq 1 ]]; then
     command -v systemctl >/dev/null || { echo "systemctl not found: --service needs systemd" >&2; exit 1; }
+    if ! root_only "$(realpath "$dest")"; then
+        echo "--service: the daemon runs as root, so its binary must be one only root can change." >&2
+        echo "Install to a root-owned prefix (the default, /usr/local) to use --service." >&2
+        exit 1
+    fi
     sed "s|/usr/local/bin/ffind|$dest|" contrib/ffind.service | sudo tee "$unit" >/dev/null
     sudo mkdir -p /var/cache/ffind
     sudo systemctl daemon-reload

@@ -17,8 +17,8 @@
 >   and `tests/daemon.sh` (root).
 >
 > Still open: reading the ZFS intent log for sub-txg freshness without `zpool sync`,
-> zstd/gzip/encrypted ZFS metadata, an XFS backend, indexing nested btrfs subvolumes
-> instead of walking them, and answering queries from the daemon's memory.
+> zstd/gzip/encrypted ZFS metadata, an XFS backend, and indexing nested btrfs subvolumes
+> instead of walking them.
 
 A Linux counterpart to voidtools **Everything**: instant filename search across every
 local filesystem. It gets its speed the way Everything does, by reading filesystem
@@ -224,7 +224,7 @@ journal but not yet checkpointed exists only in the journal area.
 
 **Live feed:** fanotify, the same as ext4.
 
-### 3.3 ZFS (your `/SsdArray` and `/PlatterArray`)
+### 3.3 ZFS
 
 **Bulk load**
 - There is no stable public ioctl for bulk-enumerating ZPL objects. Use a **highly

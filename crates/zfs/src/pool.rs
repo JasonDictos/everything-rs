@@ -143,6 +143,14 @@ fn best_uberblock(ring: &[u8], shift: u32, ring_off: u64) -> Option<Uberblock> {
     best
 }
 
+/// The GUID of the pool the kernel has imported under `name`, if any.
+pub fn imported_guid(name: &str) -> Option<u64> {
+    if name.contains('/') || name.starts_with('.') {
+        return None;
+    }
+    std::fs::read_to_string(format!("/proc/spl/kstat/zfs/{name}/guid")).ok()?.trim().parse().ok()
+}
+
 impl Pool {
     /// Finds the named pool among the system's block devices.
     pub fn open(name: &str) -> Result<Pool> {
@@ -169,11 +177,22 @@ impl Pool {
                 found.push((leaf, label));
             }
         }
-        // Several pools can share a name (old labels on reused disks): take the pool
-        // whose labels carry the newest txg.
-        let Some(guid) = found.iter().max_by_key(|(_, l)| l.cfg.u64("txg").unwrap_or(0)).and_then(|(_, l)| l.cfg.u64("pool_guid"))
-        else {
-            return Err(Error::Format(format!("no devices found for pool '{name}'")));
+        // Several pools can share a name: old labels on reused disks, or another disk
+        // (a USB stick, say) carrying a pool of the same name. When the pool is imported,
+        // the kernel says which one it is: take exactly that one. Otherwise fall back to
+        // the labels with the newest txg.
+        let guid = match imported_guid(name) {
+            Some(g) => {
+                if !found.iter().any(|(_, l)| l.cfg.u64("pool_guid") == Some(g)) {
+                    return Err(Error::Format(format!("pool '{name}' is imported, but none of its devices were found")));
+                }
+                g
+            }
+            None => found
+                .iter()
+                .max_by_key(|(_, l)| l.cfg.u64("txg").unwrap_or(0))
+                .and_then(|(_, l)| l.cfg.u64("pool_guid"))
+                .ok_or_else(|| Error::Format(format!("no devices found for pool '{name}'")))?,
         };
         found.retain(|(_, l)| l.cfg.u64("pool_guid") == Some(guid));
         let ntops = found.iter().filter_map(|(_, l)| l.cfg.u64("vdev_children")).max().unwrap_or(0) as usize;

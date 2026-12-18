@@ -4,6 +4,7 @@ description = "Zero-dependency read-only ext4 parser: superblock, inode tables, 
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true

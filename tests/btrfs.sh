@@ -38,7 +38,8 @@ cleanup() {
 trap cleanup EXIT
 
 # Wait for the commit nudge however long it takes: the tests compare exact states.
-ff() { sudo env FFIND_CACHE_DIR="$CACHE" "$FF" --sync-wait 30000 "$@"; }
+# The test filesystems live on loop devices, which ffind only indexes when told to.
+ff() { sudo env FFIND_INDEX_REMOVABLE=1 FFIND_CACHE_DIR="$CACHE" "$FF" --sync-wait 30000 "$@"; }
 expect() { sudo find "$1" -mindepth 1 -printf '%P\n' | sort; }
 listing() { ff "$1" -r 2>/dev/null | sed "s|^$1/||" | sort; }
 mode() { { ff --stats -c "$MNT" -r zzz_no_such_name 2>&1 >/dev/null || true; } | sed -n 's/^  catch-up [0-9.]* ms: \([^|]*\) |.*/\1/p' | head -1; }
@@ -135,7 +136,7 @@ same "after deleting the snapshot" "$WORK/want.txt" "$WORK/got.txt"
 
 # A running daemon must not keep a btrfs filesystem from being unmounted.
 SOCK="$WORK/btrfs-test.sock"
-(sudo env FFIND_SOCKET="$SOCK" FFIND_CACHE_DIR="$CACHE" setsid "$FF" --watch 0.3 --quiet >"$WORK/daemon.log" 2>&1 &)
+(sudo env FFIND_INDEX_REMOVABLE=1 FFIND_SOCKET="$SOCK" FFIND_CACHE_DIR="$CACHE" setsid "$FF" --watch 0.3 --quiet >"$WORK/daemon.log" 2>&1 &)
 for _ in $(seq 50); do [[ -S "$SOCK" ]] && break; sleep 0.1; done
 sleep 1.5
 [[ "$(FFIND_SOCKET="$SOCK" "$FF" --sync-wait 30000 -c "$MNT" -r -x zz_in_subvolume 2>/dev/null)" == 1 ]] && ok "daemon serves the btrfs index" || bad "daemon does not serve the btrfs index"

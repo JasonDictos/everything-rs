@@ -19,6 +19,14 @@ pub const DEFAULT_SOCKET: &str = "/run/ffind.sock";
 const MAGIC: &[u8] = b"FFIND1\0";
 const MAX_MSG: usize = 128 << 10;
 pub const MAX_WORKERS: usize = 64;
+/// Queries one user may have running at once, so one user can't take every slot.
+pub const MAX_PER_UID: usize = 8;
+/// Queries that may wait for a worker, in total and per user. Beyond this they are refused.
+pub const MAX_QUEUED: usize = 512;
+pub const MAX_QUEUED_PER_UID: usize = 128;
+/// A worker still running after this long is killed: a query whose reader stopped
+/// reading would otherwise hold its slot (and a copy of the indexes) forever.
+pub const WORKER_SECS: u32 = 900;
 const SO_PEERGROUPS: libc::c_int = 59;
 
 pub fn socket_path() -> PathBuf {
@@ -86,6 +94,16 @@ pub fn accept(lfd: RawFd, timeout: std::time::Duration) -> Option<RawFd> {
         }
         let c = libc::accept4(lfd, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC);
         (c >= 0).then_some(c)
+    }
+}
+
+/// The uid of the process at the other end of a connection.
+pub fn peer_uid(c: RawFd) -> Option<libc::uid_t> {
+    // SAFETY: getsockopt into a correctly sized struct.
+    unsafe {
+        let mut cred: libc::ucred = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        (libc::getsockopt(c, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut libc::c_void, &mut len) == 0).then_some(cred.uid)
     }
 }
 

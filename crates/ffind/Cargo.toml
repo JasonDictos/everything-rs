@@ -1,9 +1,10 @@
 [package]
 name = "ffind"
-description = "Blazing-fast find/locate alternative for Linux: instant file search over a raw ext4 index kept current via the jbd2 journal, like Everything on Windows"
+description = "File-name search for Linux: an index of ext4, ZFS and btrfs kept current from their own journals, like Everything on Windows"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true

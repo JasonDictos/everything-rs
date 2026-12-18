@@ -97,7 +97,13 @@ impl Rd<'_> {
             };
             // Nested lists carry no usable size; everything else is skipped by it.
             if !matches!(ty, 19 | 20) {
-                self.p = start + enc;
+                // The size must cover what was just read. A smaller one (0, say) would
+                // send the parser back over the same pair forever.
+                let end = start.checked_add(enc).filter(|&e| e >= self.p && e <= self.b.len());
+                self.p = match end {
+                    Some(e) => e,
+                    None => return fmt_err("nvlist pair with a bad size"),
+                };
             }
             out.0.push((name, v));
         }
@@ -110,4 +116,46 @@ pub fn parse(b: &[u8]) -> Result<NvList> {
         return fmt_err("not an XDR nvlist");
     }
     Rd { b, p: 4 }.list(0)
+}
+
+#[cfg(test)]
+mod tests {
+    /// A pair that claims to be 0 bytes long once made the parser loop, allocating.
+    #[test]
+    fn zero_sized_pair_is_rejected() {
+        let mut b = vec![1, 0, 0, 0]; // encoding header
+        b.extend_from_slice(&[0; 8]); // version, flags
+        b.extend_from_slice(&0u32.to_be_bytes()); // encoded size: 0
+        b.extend_from_slice(&16u32.to_be_bytes()); // decoded size: not a terminator
+        b.extend_from_slice(&1u32.to_be_bytes()); // name length
+        b.extend_from_slice(b"a\0\0\0");
+        b.extend_from_slice(&1u32.to_be_bytes()); // type
+        b.extend_from_slice(&1u32.to_be_bytes()); // elements
+        b.extend_from_slice(&[0; 64]);
+        assert!(super::parse(&b).is_err());
+    }
+
+    #[test]
+    fn random_nvlists_never_panic() {
+        let mut s = 0x5eed_00b1u64;
+        let mut next = || {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            s.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        for round in 0..20_000 {
+            let n = 12 + (next() as usize % 4096);
+            let mut b: Vec<u8> = (0..n).map(|_| next() as u8).collect();
+            b[0] = 1; // XDR, so parsing gets past the header
+            if round % 2 == 0 {
+                // Plausible pair headers: small sizes and types, so it recurses.
+                for at in (12..n.saturating_sub(16)).step_by(16) {
+                    b[at..at + 4].copy_from_slice(&((next() % 64) as u32).to_be_bytes());
+                    b[at + 8..at + 12].copy_from_slice(&((next() % 24) as u32).to_be_bytes());
+                }
+            }
+            let _ = super::parse(&b);
+        }
+    }
 }

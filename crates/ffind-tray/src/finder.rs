@@ -119,7 +119,8 @@ pub fn rank(path: &str, query: &str, home: &str) -> (u8, u8, u8, usize, String) 
 }
 
 pub fn ffind_args(query: &str, match_case: bool, kind: &str) -> Vec<String> {
-    let mut a = vec!["-l".to_string(), "-n".into(), FETCH.to_string(), "-q".into()];
+    // --no-sync: a search per keystroke must not force a filesystem commit each time.
+    let mut a = vec!["-l".to_string(), "-n".into(), FETCH.to_string(), "-q".into(), "--no-sync".into()];
     if !match_case {
         a.push("-a".into());
     }

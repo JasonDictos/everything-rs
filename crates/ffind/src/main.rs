@@ -43,7 +43,7 @@ NAME
                                                       '*bobo*' for "contains bobo"
   path glob     contains '/': matched against the full path, on component boundaries;
                 * and ? stay inside one component, ** spans any depth
-                'src/*.rs'   'include/**/stdio.h'   '/home/*/.ssh/id_*'
+                'src/*.rs'   'include/**/stdio.h'   '/etc/*/*.conf'
   Quote globs so the shell doesn't expand them.
 
 OPTIONS
@@ -82,7 +82,7 @@ EXAMPLES
   ffind ~/src '*.rs' -r -c                 how many Rust files under ~/src
   ffind / -r -t d node_modules             every node_modules dir
   ffind 'include/**/openssl/*.h'           headers in any include tree
-  ffind '/home/*/.ssh/id_*'                every user's SSH keys
+  ffind '/etc/**/*.conf' -l                every config file under /etc
   ffind --size +1G -l '*'                  every file over 1 GiB, with sizes
   ffind --mtime -15m -t f '*'              files changed in the last 15 minutes
   ffind -0 -t f '*.orig' | xargs -0 rm     delete leftover .orig files
@@ -106,7 +106,7 @@ HOW IT WORKS (no daemon)
   newer than the saved txg. `zpool sync` is the commit nudge.
   btrfs (as root): reads each mounted subvolume through the kernel's tree-search ioctl.
   The cursor is a transaction id: the search skips every tree node older than it.
-  Nested subvolumes and snapshots are walked. `syncfs` is the commit nudge.
+  Nested subvolumes and snapshots are walked. The nudge commits metadata only.
   --watch SECS runs the same catch-up in a loop, as a daemon (see USAGE.md).
   Other filesystems, or no permission: a parallel getdents walk, like find.
   Non-root users only see entries in directories they can read.
@@ -128,6 +128,8 @@ struct Cfg {
     image: Option<(PathBuf, PathBuf)>,
     /// How long to wait for the commit nudge (None = don't nudge).
     sync_wait: Option<Duration>,
+    /// `--sync-wait` was given (`--follow` only nudges when asked to).
+    sync_asked: bool,
     /// Daemon mode: follow every indexed filesystem at this interval.
     watch: Option<Duration>,
     /// Print changes as they happen.
@@ -179,6 +181,7 @@ fn parse_args(mut args: Vec<String>) -> Result<Cfg, String> {
         threads: ext4::par::default_threads(),
         image: None,
         sync_wait: Some(Duration::from_millis(100)),
+        sync_asked: false,
         watch: None,
         follow: false,
         out: OutOpts { term: b'\n', ..Default::default() },
@@ -230,6 +233,7 @@ fn parse_args(mut args: Vec<String>) -> Result<Cfg, String> {
             "--sync-wait" => {
                 let ms: u64 = val(&a, &mut args)?.parse().map_err(|_| "bad --sync-wait".to_string())?;
                 cfg.sync_wait = (ms > 0).then(|| Duration::from_millis(ms));
+                cfg.sync_asked = true;
             }
             "-t" | "--type" => {
                 for word in val(&a, &mut args)?.split(',').map(str::trim) {
@@ -822,8 +826,9 @@ fn plan(cfg: &Cfg, mounts: &[Mount]) -> (Vec<Src>, Vec<String>) {
     let usable = |m: &Mount| {
         !cfg.no_index
             && match mounts::class(&m.fstype) {
-                Class::Ext4 => true,
-                Class::Zfs | Class::Btrfs => cfg.image.is_none() && zfs_readable(),
+                Class::Ext4 => cfg.image.is_some() || !mounts::user_controlled(m),
+                Class::Btrfs => cfg.image.is_none() && zfs_readable() && !mounts::user_controlled(m),
+                Class::Zfs => cfg.image.is_none() && zfs_readable(),
                 _ => false,
             }
     };
@@ -1209,9 +1214,9 @@ fn follow(cfg: &Cfg) -> u8 {
             threads: cfg.threads,
             rebuild: false,
             live: true,
-            // Without a nudge, changes show up when the filesystem next commits by
-            // itself (seconds on ext4 and ZFS, possibly minutes on btrfs).
-            nudges: if cfg.sync_wait.is_some() { start_nudges(&srcs) } else { HashMap::new() },
+            // Polling every second must not force a commit every second: changes show
+            // up when the filesystem commits by itself, unless --sync-wait is given.
+            nudges: if cfg.sync_asked && cfg.sync_wait.is_some() { start_nudges(&srcs) } else { HashMap::new() },
             deadline: t0 + cfg.sync_wait.unwrap_or_default(),
             readonly: true,
             events: Some(Mutex::new(Vec::new())),
@@ -1226,6 +1231,7 @@ fn follow(cfg: &Cfg) -> u8 {
         }
         state.clear();
         let done: Vec<(Key, Mount, Result<Loaded, String>)> = std::thread::scope(|s| {
+            let ids: Vec<(Key, Mount)> = jobs.iter().map(|j| (j.0.clone(), j.1.clone())).collect();
             let handles: Vec<_> = jobs
                 .into_iter()
                 .map(|(key, m, old)| {
@@ -1245,7 +1251,13 @@ fn follow(cfg: &Cfg) -> u8 {
                     })
                 })
                 .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
+            // A panic in one filesystem's reader (corrupt or hostile metadata) costs that
+            // filesystem its in-memory state, which is reloaded next time: not the daemon.
+            handles
+                .into_iter()
+                .zip(ids)
+                .map(|(h, (key, m))| h.join().unwrap_or_else(|_| (key, m, Err("internal error while reading this filesystem (see the log)".into()))))
+                .collect()
         });
         for (key, m, r) in done {
             match r {
@@ -1329,7 +1341,10 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
     let mut state: HashMap<Key, (Mount, Loaded)> = HashMap::new();
     let mut failed: HashSet<PathBuf> = HashSet::new();
     let mut first = true;
-    let mut workers = 0usize;
+    // Running query workers: pid -> uid of the caller.
+    let mut workers: HashMap<libc::pid_t, libc::uid_t> = HashMap::new();
+    // Accepted queries waiting for a worker: connection, uid, when it arrived.
+    let mut queued: std::collections::VecDeque<(libc::c_int, libc::uid_t, Instant)> = std::collections::VecDeque::new();
     loop {
         // 1. Catch up every indexed filesystem (and load the ones that are new).
         let mounts = mounts::read();
@@ -1356,6 +1371,7 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
         // Whatever is left was unmounted.
         state.clear();
         let done: Vec<(Key, Mount, Result<Loaded, String>)> = std::thread::scope(|s| {
+            let ids: Vec<(Key, Mount)> = jobs.iter().map(|j| (j.0.clone(), j.1.clone())).collect();
             let handles: Vec<_> = jobs
                 .into_iter()
                 .map(|(key, m, old)| {
@@ -1390,7 +1406,13 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
                     })
                 })
                 .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
+            // A panic in one filesystem's reader (corrupt or hostile metadata) costs that
+            // filesystem its in-memory state, which is reloaded next time: not the daemon.
+            handles
+                .into_iter()
+                .zip(ids)
+                .map(|(h, (key, m))| h.join().unwrap_or_else(|_| (key, m, Err("internal error while reading this filesystem (see the log)".into()))))
+                .collect()
         });
         for (key, m, r) in done {
             match r {
@@ -1426,8 +1448,12 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
             // SAFETY: plain waitpid on our own children.
             unsafe {
                 let mut st = 0;
-                while workers > 0 && libc::waitpid(-1, &mut st, libc::WNOHANG) > 0 {
-                    workers -= 1;
+                loop {
+                    let pid = libc::waitpid(-1, &mut st, libc::WNOHANG);
+                    if pid <= 0 {
+                        break;
+                    }
+                    workers.remove(&pid);
                 }
             }
             let since_poll = polled.elapsed();
@@ -1439,22 +1465,37 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
                 std::thread::sleep(left);
                 break;
             };
-            let Some(conn) = daemon::accept(fd, left) else { continue };
-            let accepted = Instant::now();
-            if workers >= daemon::MAX_WORKERS {
-                unsafe { libc::close(conn) };
-                continue;
+            // Queries over the limits wait here until one of their user's finishes. With
+            // some waiting, look for finished workers often.
+            let wait = if queued.is_empty() { left } else { left.min(Duration::from_millis(5)) };
+            if let Some(c) = daemon::accept(fd, wait) {
+                let uid = daemon::peer_uid(c);
+                let mine = queued.iter().filter(|q| Some(q.1) == uid).count();
+                match uid {
+                    Some(u) if mine < daemon::MAX_QUEUED_PER_UID && queued.len() < daemon::MAX_QUEUED => queued.push_back((c, u, Instant::now())),
+                    _ => unsafe {
+                        libc::close(c);
+                    },
+                }
             }
+            let running = |u: libc::uid_t| workers.values().filter(|&&w| w == u).count();
+            let ready = if workers.len() >= daemon::MAX_WORKERS { None } else { queued.iter().position(|q| running(q.1) < daemon::MAX_PER_UID) };
+            let Some((conn, uid, accepted)) = ready.and_then(|i| queued.remove(i)) else { continue };
             // SAFETY: no other thread exists here. The child answers one query from its
             // own copy of the indexes and exits without returning.
             match unsafe { libc::fork() } {
                 0 => {
-                    unsafe { libc::close(fd) };
+                    unsafe {
+                        libc::close(fd);
+                        libc::alarm(daemon::WORKER_SECS);
+                    }
                     let mine = std::mem::take(&mut state);
                     let code = daemon::handle(conn, move |req| serve_one(req, mine, accepted));
                     unsafe { libc::_exit(code as i32) };
                 }
-                pid if pid > 0 => workers += 1,
+                pid if pid > 0 => {
+                    workers.insert(pid, uid);
+                }
                 _ => {}
             }
             unsafe { libc::close(conn) };
@@ -1553,16 +1594,25 @@ fn serve_one(req: daemon::Request, state: HashMap<(u32, u32, String), (Mount, Lo
                 s.spawn(move || {
                     // If this fails the index is still what the daemon had: use that.
                     let _ = dbs.catch_up(&m, &mut l);
-                    // Don't keep a btrfs mount busy while searching and exiting.
-                    if matches!(l.src, Source::Btrfs(_)) {
-                        l.src = Source::Closed;
-                    }
+                    // Close the devices before the worker becomes the caller: it keeps
+                    // only the index in memory (and no btrfs mount is kept busy).
+                    l.src = Source::Closed;
                     l.open = Duration::ZERO;
                     (key, l)
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+        // A filesystem whose reader panicked is left out of this search, with a note.
+        handles
+            .into_iter()
+            .filter_map(|h| match h.join() {
+                Ok(r) => Some(r),
+                Err(_) => {
+                    eprintln!("ffind: an indexed filesystem could not be read (see the daemon's log); results are incomplete");
+                    None
+                }
+            })
+            .collect()
     });
     if stats {
         eprintln!("[daemon] worker ready {:.1} ms after the connection; indexes caught up {:.1} ms later", ms(t0 - accepted), ms(t0.elapsed()));
@@ -1573,12 +1623,11 @@ fn serve_one(req: daemon::Request, state: HashMap<(u32, u32, String), (Mount, Lo
         dbs.cells.lock().unwrap().insert(key, cell);
     }
     PRELOADED.store(true, std::sync::atomic::Ordering::Relaxed);
-    // This is an admin tool that indexes the whole system: by default every caller sees
-    // every name, the way Everything's service works on Windows. Setting FFIND_GROUP
-    // restricts that to the group's members; other users then only see what they could
-    // list themselves.
+    // By default a caller sees only what they could have listed themselves. The
+    // daemon's FFIND_GROUP widens that: members of the named group see every name in
+    // the index (like Everything's service on Windows), and "*" means every user.
     let group = std::env::var("FFIND_GROUP").unwrap_or_default();
-    let trusted = req.uid == 0 || group.is_empty() || req.is_member(&group);
+    let trusted = req.uid == 0 || group == "*" || (!group.is_empty() && req.is_member(&group));
     TRUSTED.store(trusted, std::sync::atomic::Ordering::Relaxed);
     // Become the caller. Everything below runs with their permissions only.
     if let Err(e) = req.drop_privileges() {
@@ -1608,7 +1657,7 @@ fn serve_one(req: daemon::Request, state: HashMap<(u32, u32, String), (Mount, Lo
 /// worker has given up root.
 static PRELOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Set in a daemon worker unless FFIND_GROUP excludes the caller: index results are not
+/// Set in a daemon worker when FFIND_GROUP trusts the caller: index results are not
 /// filtered by the caller's permissions. (The worker still runs as the caller, so
 /// `stat` details and directory walks stay limited to what they can reach.)
 static TRUSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1618,6 +1667,17 @@ fn search(mut cfg: Cfg, t0: Instant, pre: Option<(Vec<Mount>, Dbs)>) -> u8 {
         Some((m, d)) => (Some(m), Some(d)),
         None => (None, None),
     };
+    // --image skips the per-user filtering (it shows the image's own names). With
+    // cap_dac_read_search installed, that would let anyone list any image or device:
+    // allow it only for files the real user may read anyway. (access() checks the real
+    // uid, not the capability.)
+    if let Some((img, _)) = &cfg.image {
+        let readable = std::ffi::CString::new(img.as_os_str().as_bytes()).is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::R_OK) } == 0);
+        if unsafe { libc::getuid() } != 0 && !readable {
+            eprintln!("ffind: {}: not readable by you", img.display());
+            return 2;
+        }
+    }
     let mut mounts = pre_mounts.unwrap_or_else(mounts::read);
     if let Some((img, mp)) = &cfg.image {
         mounts = vec![Mount {
@@ -1668,6 +1728,8 @@ fn search(mut cfg: Cfg, t0: Instant, pre: Option<(Vec<Mount>, Dbs)>) -> u8 {
         readonly: false,
         events: None,
     });
+    // SAFETY: isatty on our own stdout.
+    cfg.out.escape = cfg.out.term == b'\n' && unsafe { libc::isatty(1) } == 1;
     let (sink, writer) = out::start(cfg.out.clone());
     let cx = Ctx {
         cfg: &cfg,

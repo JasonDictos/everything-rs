@@ -9,9 +9,11 @@ ExecStart=/usr/local/bin/ffind --watch 2 --quiet
 Restart=on-failure
 RestartSec=5
 # Reads block devices, writes /var/cache/ffind, serves /run/ffind.sock. Each search
-# runs in a worker that switches to the calling user. Every local user sees every file
-# name. To limit that to one group (others then see only what they could list), add:
+# runs in a worker that switches to the calling user and sees only what that user
+# could list. To let one group see every file name on the machine (like Everything's
+# service on Windows), add:
 #   Environment=FFIND_GROUP=wheel
+# or FFIND_GROUP=* for every local user.
 # No mount sandboxing (ProtectSystem, ProtectHome, PrivateTmp): searches must see the
 # same mounts and paths as the users asking.
 NoNewPrivileges=yes
