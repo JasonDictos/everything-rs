@@ -1,5 +1,5 @@
 [Unit]
-Description=ffind index daemon (follows the ext4 journal and ZFS transaction groups)
+Description=ffind daemon (keeps the file indexes current and answers searches on /run/ffind.sock)
 Documentation=https://github.com/JasonDictos/ffind-rs
 After=local-fs.target zfs-mount.service
 
@@ -8,13 +8,11 @@ Type=simple
 ExecStart=/usr/local/bin/ffind --watch 2 --quiet
 Restart=on-failure
 RestartSec=5
-Nice=10
-IOSchedulingClass=idle
-# Reads block devices and writes /var/cache/ffind; needs nothing else.
-ProtectHome=read-only
+# Reads block devices, writes /var/cache/ffind, serves /run/ffind.sock. Each search
+# runs in a worker that switches to the calling user. Members of the "ffind" group
+# (Environment=FFIND_GROUP=... to change it, empty to disable) get unfiltered results.
 ProtectSystem=full
 ReadWritePaths=/var/cache/ffind
-PrivateNetwork=yes
 NoNewPrivileges=yes
 
 [Install]

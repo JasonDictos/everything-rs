@@ -1044,7 +1044,48 @@ impl Snapshot {
 
     // ---- search ------------------------------------------------------------------
 
+    /// Whether the calling user could have discovered directory `ino` by listing their
+    /// way down from `stop` (the search root): every directory on the way must be
+    /// listable and searchable, and `ino` itself listable. Checking only `ino` would
+    /// reveal names under a traverse-only (mode 711) parent.
+    fn visible(
+        &self,
+        view: &View,
+        stop: u32,
+        ino: u32,
+        memo: &mut HashMap<u32, Option<Rc<Vec<u8>>>>,
+        access: &mut HashMap<u32, bool>,
+    ) -> bool {
+        let mut chain = Vec::new();
+        let mut cur = ino;
+        let mut ok = loop {
+            if let Some(&v) = access.get(&cur) {
+                break v;
+            }
+            chain.push(cur);
+            if cur == stop || cur == view.root {
+                break true;
+            }
+            match self.parent(cur) {
+                Some((p, _)) if chain.len() < 4096 => cur = p,
+                _ => break false,
+            }
+        };
+        for &c in chain.iter().rev() {
+            if ok {
+                let mode = if c == ino { libc::R_OK } else { libc::R_OK | libc::X_OK };
+                ok = view.dir_path(self, c, memo, 0).is_some_and(|p| can_access(&p, mode));
+            }
+            access.insert(c, ok);
+        }
+        ok
+    }
+
     pub fn search(&self, view: &View, scope: Scope, pat: &Pattern, sink: &Sink, threads: usize) {
+        let stop = match scope {
+            Scope::All => view.root,
+            Scope::Children(i) | Scope::Subtree(i) => i,
+        };
         let list: Vec<D> = match scope {
             Scope::All => {
                 let mut v: Vec<D> = (0..self.base.dirs().len()).filter(|&i| !self.ov.masked[i]).map(D::B).collect();
@@ -1103,7 +1144,7 @@ impl Snapshot {
                                     skip = true;
                                     return;
                                 };
-                                if view.check_access && !*access.entry(dino).or_insert_with(|| can_read(&dp)) {
+                                if view.check_access && !self.visible(view, stop, dino, &mut memo, &mut access) {
                                     skip = true;
                                     return;
                                 }
@@ -1127,9 +1168,9 @@ impl Snapshot {
     }
 }
 
-fn can_read(p: &[u8]) -> bool {
+fn can_access(p: &[u8], mode: libc::c_int) -> bool {
     let Ok(c) = std::ffi::CString::new(p.to_vec()) else { return false };
-    unsafe { libc::access(c.as_ptr(), libc::R_OK) == 0 }
+    unsafe { libc::access(c.as_ptr(), mode) == 0 }
 }
 
 pub enum Scope {

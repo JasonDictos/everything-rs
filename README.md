@@ -22,7 +22,7 @@ ffind --mtime -15m -t f '*'      # files changed in the last 15 minutes
 |---|---|---|---|---|
 | Name search over 7M files on 5 filesystems | **0.06 s** | several seconds | fast | walks the tree |
 | Sees files created a moment ago | **yes** (journal cursor + commit nudge) | yes | no (until `updatedb`) | yes |
-| Background daemon or cron | **optional** (`--watch`) | none | `updatedb` cron | none |
+| Background service | optional root daemon with a socket, so users search without sudo | none | `updatedb` cron | none |
 | Works on any filesystem | yes (parallel walk fallback) | yes | yes | yes |
 
 Measured on a desktop with two NVMe ext4 filesystems (4.8M files), an 8-SSD ZFS stripe
@@ -44,16 +44,20 @@ milliseconds. See [USAGE.md](USAGE.md#how-it-works).
   in. A catch-up walks the dataset's object table and skips everything not newer than
   the saved txg, the way `zfs send -i` finds changes, so it reads only what changed.
 - **On-disk database**: an mmap'd base index plus an append-only, CRC-checked change log,
-  compacted automatically. No daemon is required; `ffind --watch` is there if you want one.
+  compacted automatically.
+- **Optional daemon** (`ffind --watch`, or `./install.sh --service`): keeps the indexes
+  current and answers searches from any user over a Unix socket. Members of the `ffind`
+  group see every name, like Everything's service on Windows. Everyone else is limited
+  to what they could list themselves.
 - **Globs and path globs**: `*.rs`, `IMG_????.jpg`, `src/**/*.h`, `/home/*/.ssh/id_*`, plus
   `-a` for case-insensitive and Unicode-aware matching.
 - **find-style filters**: type (`-t f d l`), size, mtime, exact name, limit, sort,
   NUL-separated output for `xargs -0`.
 - **Streaming, parallel output** from every filesystem at once.
-- **Fallback for everything else** (XFS, btrfs, NFS, FAT): a work-stealing parallel
-  `getdents` walker, typically 5-15x faster than `find`.
-- **Safe for multi-user systems**: results are filtered by what the calling user can read,
-  and root's database is kept at mode 0600.
+- **Everything else is still searched** (XFS, btrfs, FAT, /tmp): a work-stealing
+  parallel `getdents` walker, typically 5-15x faster than `find`.
+- **Safe for multi-user systems**: the database is root-only (mode 0600), and results
+  for users outside the trusted group are filtered by what they can list.
 - **Small**: pure Rust with 3 dependencies (`libc`, `memchr`, `memmap2`). The `ext4` and
   `zfs` parser crates have none beyond `libc`.
 
@@ -63,7 +67,7 @@ milliseconds. See [USAGE.md](USAGE.md#how-it-works).
 git clone https://github.com/JasonDictos/ffind-rs && cd ffind-rs
 ./install.sh               # or: ./install.sh --user   (~/.local/bin, no root)
 sudo ffind --stats -c x    # build the indexes once
-./install.sh --service     # optional: background daemon that keeps them current
+./install.sh --service     # optional: root daemon, so `ffind` works without sudo
 ```
 
 Requires Linux and a Rust toolchain ([rustup.rs](https://rustup.rs)). Reading the disks
@@ -91,6 +95,8 @@ Tests, all compared against `find`:
 
 - `tests/oracle.sh`: the raw ext4 parser on 12 mkfs feature variants (no root needed).
 - `tests/e2e.sh`: 31 index, journal and sweep scenarios on ext4 images (no root needed).
+- `tests/daemon.sh`: 20 checks of the query socket as an ordinary user (needs root to
+  start the daemon): filtering, the trusted group, Ctrl-C, concurrent clients.
 - `tests/zfs.sh`: 50 checks on throwaway file-backed pools (needs root): seven pool
   layouts, a degraded RAID-Z, child datasets, renames, moved trees, deletes, rollback.
 

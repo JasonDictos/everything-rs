@@ -1,0 +1,323 @@
+//! The daemon's query socket.
+//!
+//! The index holds every file name on the machine, so only root may read it. To let
+//! ordinary users search it, the root daemon listens on a Unix socket. A client sends
+//! its arguments, working directory, and its own stdout and stderr (as file descriptors).
+//! For each connection the daemon forks a worker, which loads the indexes as root and
+//! then becomes the calling user for good: uid, gid and groups, with no way back. Only
+//! after that does it look at the arguments and search, so permission checks, `stat`
+//! calls and directory walks all happen as that user, and results go straight to the
+//! user's terminal or pipe.
+
+use std::ffi::OsStr;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::RawFd;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_SOCKET: &str = "/run/ffind.sock";
+const MAGIC: &[u8] = b"FFIND1\0";
+const MAX_MSG: usize = 128 << 10;
+const MAX_WORKERS: usize = 64;
+const SO_PEERGROUPS: libc::c_int = 59;
+
+pub fn socket_path() -> PathBuf {
+    std::env::var_os("FFIND_SOCKET").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET))
+}
+
+pub struct Request {
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub uid: libc::uid_t,
+    pub gid: libc::gid_t,
+    groups: Option<Vec<libc::gid_t>>,
+    conn: RawFd,
+}
+
+fn sockaddr(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
+    let b = path.as_os_str().as_bytes();
+    // SAFETY: an all-zero sockaddr_un is valid.
+    let mut a: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if b.len() >= a.sun_path.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "socket path too long"));
+    }
+    a.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (d, s) in a.sun_path.iter_mut().zip(b) {
+        *d = *s as libc::c_char;
+    }
+    Ok((a, std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t))
+}
+
+fn new_socket() -> io::Result<RawFd> {
+    // SEQPACKET: connection-oriented, and one send is one message.
+    // SAFETY: plain syscall.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+/// Creates the listening socket, open to every local user.
+pub fn listen(path: &Path) -> io::Result<RawFd> {
+    let (addr, len) = sockaddr(path)?;
+    let _ = std::fs::remove_file(path);
+    let fd = new_socket()?;
+    // SAFETY: valid fd and address.
+    unsafe {
+        if libc::bind(fd, &addr as *const _ as *const libc::sockaddr, len) != 0 || libc::listen(fd, 64) != 0 {
+            let e = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(e);
+        }
+    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    Ok(fd)
+}
+
+/// Accepts connections forever, one forked worker per query. The calling process must
+/// be single-threaded.
+pub fn serve(lfd: RawFd, handler: fn(Request) -> u8) -> ! {
+    let mut live = 0usize;
+    loop {
+        // SAFETY: plain syscalls; the child only runs our own code and then _exits.
+        unsafe {
+            let mut st = 0;
+            while live > 0 && libc::waitpid(-1, &mut st, libc::WNOHANG) > 0 {
+                live -= 1;
+            }
+            let mut pfd = libc::pollfd { fd: lfd, events: libc::POLLIN, revents: 0 };
+            if libc::poll(&mut pfd, 1, if live > 0 { 500 } else { -1 }) <= 0 {
+                continue;
+            }
+            let c = libc::accept4(lfd, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC);
+            if c < 0 {
+                continue;
+            }
+            if live >= MAX_WORKERS {
+                libc::close(c);
+                continue;
+            }
+            match libc::fork() {
+                0 => {
+                    libc::close(lfd);
+                    let code = worker(c, handler);
+                    libc::_exit(code as i32);
+                }
+                pid if pid > 0 => live += 1,
+                _ => {}
+            }
+            libc::close(c);
+        }
+    }
+}
+
+fn worker(c: RawFd, handler: fn(Request) -> u8) -> u8 {
+    // SAFETY: syscalls on our own descriptors, with buffers sized for them.
+    unsafe {
+        let tv = libc::timeval { tv_sec: 2, tv_usec: 0 };
+        libc::setsockopt(c, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &tv as *const _ as *const libc::c_void, std::mem::size_of_val(&tv) as u32);
+        let mut buf = vec![0u8; MAX_MSG + 1];
+        let mut cbuf = [0u8; 64];
+        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr() as *mut libc::c_void, iov_len: buf.len() };
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = cbuf.len() as _;
+        let n = libc::recvmsg(c, &mut msg, libc::MSG_CMSG_CLOEXEC);
+        if n <= 0 || n as usize > MAX_MSG || msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
+            return 3;
+        }
+        let mut fds: Vec<RawFd> = Vec::new();
+        let mut cm = libc::CMSG_FIRSTHDR(&msg);
+        while !cm.is_null() {
+            if (*cm).cmsg_level == libc::SOL_SOCKET && (*cm).cmsg_type == libc::SCM_RIGHTS {
+                let count = ((*cm).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<RawFd>();
+                let data = libc::CMSG_DATA(cm) as *const RawFd;
+                for i in 0..count {
+                    fds.push(std::ptr::read_unaligned(data.add(i)));
+                }
+            }
+            cm = libc::CMSG_NXTHDR(&msg, cm);
+        }
+        let payload = &buf[..n as usize];
+        if fds.len() != 2 || !payload.starts_with(MAGIC) || payload.last() != Some(&0) {
+            return 3;
+        }
+        let mut parts = payload[MAGIC.len()..payload.len() - 1].split(|&b| b == 0);
+        let cwd = PathBuf::from(OsStr::from_bytes(parts.next().unwrap_or(b"/")));
+        let args: Vec<String> = parts.map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+
+        let mut cred: libc::ucred = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        if libc::getsockopt(c, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut libc::c_void, &mut len) != 0 {
+            return 3;
+        }
+        let mut gbuf = vec![0 as libc::gid_t; 1024];
+        let mut glen = (gbuf.len() * std::mem::size_of::<libc::gid_t>()) as libc::socklen_t;
+        let groups = (libc::getsockopt(c, libc::SOL_SOCKET, SO_PEERGROUPS, gbuf.as_mut_ptr() as *mut libc::c_void, &mut glen) == 0).then(|| {
+            gbuf.truncate(glen as usize / std::mem::size_of::<libc::gid_t>());
+            gbuf
+        });
+        // From here on, output goes to the caller's own stdout and stderr.
+        if libc::dup2(fds[0], 1) < 0 || libc::dup2(fds[1], 2) < 0 {
+            return 3;
+        }
+        libc::close(fds[0]);
+        libc::close(fds[1]);
+        let code = handler(Request { args, cwd, uid: cred.uid, gid: cred.gid, groups, conn: c });
+        libc::send(c, &code as *const u8 as *const libc::c_void, 1, libc::MSG_NOSIGNAL);
+        code
+    }
+}
+
+impl Request {
+    /// Becomes the calling user, permanently. Must run while single-threaded.
+    pub fn drop_privileges(&self) -> Result<(), String> {
+        // SAFETY: credential syscalls; every result is checked.
+        unsafe {
+            let ok = match &self.groups {
+                Some(g) => libc::setgroups(g.len(), g.as_ptr()) == 0,
+                None => {
+                    let pw = libc::getpwuid(self.uid);
+                    !pw.is_null() && libc::initgroups((*pw).pw_name, self.gid) == 0
+                }
+            };
+            if !ok || libc::setresgid(self.gid, self.gid, self.gid) != 0 || libc::setresuid(self.uid, self.uid, self.uid) != 0 {
+                return Err(format!("could not switch to uid {}: {}", self.uid, io::Error::last_os_error()));
+            }
+            if libc::getuid() != self.uid || libc::geteuid() != self.uid || libc::getegid() != self.gid {
+                return Err("privileges were not dropped".into());
+            }
+            if self.uid != 0 && libc::setuid(0) == 0 {
+                return Err("privileges could be regained".into());
+            }
+            // The index stays mapped in this process: keep the user from reading our
+            // memory through /proc or ptrace.
+            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        }
+        Ok(())
+    }
+
+    /// Whether the caller belongs to `group`: by the credentials of the connecting
+    /// process, or by the group database (so a newly added member needn't log in again).
+    pub fn is_member(&self, group: &str) -> bool {
+        let Ok(name) = std::ffi::CString::new(group) else { return false };
+        // SAFETY: NSS lookups in a single-threaded worker; pointers are checked and
+        // only read before the next lookup.
+        unsafe {
+            let gr = libc::getgrnam(name.as_ptr());
+            if gr.is_null() {
+                return false;
+            }
+            let gid = (*gr).gr_gid;
+            if self.gid == gid || self.groups.as_ref().is_some_and(|g| g.contains(&gid)) {
+                return true;
+            }
+            let mut members: Vec<Vec<u8>> = Vec::new();
+            let mut m = (*gr).gr_mem;
+            while !m.is_null() && !(*m).is_null() {
+                members.push(std::ffi::CStr::from_ptr(*m).to_bytes().to_vec());
+                m = m.add(1);
+            }
+            let pw = libc::getpwuid(self.uid);
+            !pw.is_null() && members.iter().any(|n| n.as_slice() == std::ffi::CStr::from_ptr((*pw).pw_name).to_bytes())
+        }
+    }
+
+    /// Exits this worker as soon as the client goes away (Ctrl-C, closed terminal).
+    pub fn exit_when_client_leaves(&self) {
+        let c = self.conn;
+        std::thread::spawn(move || {
+            let mut pfd = libc::pollfd { fd: c, events: libc::POLLRDHUP, revents: 0 };
+            // SAFETY: poll on our own socket.
+            unsafe {
+                while libc::poll(&mut pfd, 1, -1) < 0 {}
+                libc::_exit(130);
+            }
+        });
+    }
+}
+
+/// Sends a query to the daemon and waits for it to finish. `None` means the daemon
+/// could not be used and nothing was printed: search locally instead.
+pub fn client(path: &Path, args: &[String]) -> Option<u8> {
+    let (addr, len) = sockaddr(path).ok()?;
+    let cwd = std::env::current_dir().ok()?;
+    let mut payload = MAGIC.to_vec();
+    payload.extend_from_slice(cwd.as_os_str().as_bytes());
+    payload.push(0);
+    for a in args {
+        if a.as_bytes().contains(&0) {
+            return None;
+        }
+        payload.extend_from_slice(a.as_bytes());
+        payload.push(0);
+    }
+    if payload.len() > MAX_MSG {
+        return None;
+    }
+    let fd = new_socket().ok()?;
+    // SAFETY: syscalls on our own socket, with a correctly sized control buffer.
+    unsafe {
+        if libc::connect(fd, &addr as *const _ as *const libc::sockaddr, len) != 0 {
+            libc::close(fd);
+            return None;
+        }
+        let pass: [RawFd; 2] = [1, 2];
+        let space = libc::CMSG_SPACE(std::mem::size_of_val(&pass) as u32) as usize;
+        let mut cbuf = vec![0u8; space];
+        let mut iov = libc::iovec { iov_base: payload.as_mut_ptr() as *mut libc::c_void, iov_len: payload.len() };
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = space as _;
+        let cm = libc::CMSG_FIRSTHDR(&msg);
+        (*cm).cmsg_level = libc::SOL_SOCKET;
+        (*cm).cmsg_type = libc::SCM_RIGHTS;
+        (*cm).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(&pass) as u32) as _;
+        std::ptr::copy_nonoverlapping(pass.as_ptr() as *const u8, libc::CMSG_DATA(cm), std::mem::size_of_val(&pass));
+        if libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) < 0 {
+            libc::close(fd);
+            return None;
+        }
+        // The worker now writes to our stdout directly; we only wait for its exit code.
+        let mut code = 0u8;
+        loop {
+            let n = libc::recv(fd, &mut code as *mut u8 as *mut libc::c_void, 1, 0);
+            if n == 1 {
+                break;
+            }
+            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            eprintln!("ffind: the daemon dropped the query (see: journalctl -u ffind)");
+            code = 2;
+            break;
+        }
+        libc::close(fd);
+        Some(code)
+    }
+}
+
+/// Makes this process die when its parent does.
+pub fn die_with_parent() {
+    // SAFETY: plain prctl.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) };
+}
+
+
+/// True if something is accepting connections on the socket.
+pub fn probe(path: &Path) -> bool {
+    let Ok((addr, len)) = sockaddr(path) else { return false };
+    let Ok(fd) = new_socket() else { return false };
+    // SAFETY: connect and close on our own socket.
+    unsafe {
+        let ok = libc::connect(fd, &addr as *const _ as *const libc::sockaddr, len) == 0;
+        libc::close(fd);
+        ok
+    }
+}

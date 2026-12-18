@@ -10,6 +10,8 @@ use ffind::nudge::Nudge;
 use ffind::out::{self, ft, Cmp, OutOpts, Sink};
 use ffind::walk;
 use ffind::zindex::{Stop, ZfsSrc};
+
+mod daemon;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,14 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+
+/// `println!` that doesn't panic when stdout is a closed pipe (`ffind ... | head`).
+macro_rules! outln {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
 
 const HELP: &str = r#"ffind - instant file-name search (raw ext4 and ZFS indexes that follow the journal)
 
@@ -45,7 +55,8 @@ OPTIONS
   -s, --sort           sort output by path (otherwise streamed as found)
   -c, --count          print only the number of matches
   -0, --null           NUL-terminate results (for xargs -0)
-  -A, --all-fs         global search also walks non-indexed filesystems (xfs, btrfs, ...)
+  -I, --indexed-only   global search skips filesystems without an index (btrfs, xfs,
+                       vfat, /tmp, ...) instead of walking them
       --no-index       never use the raw index (pure parallel walk)
       --rebuild        discard saved indexes and rebuild
       --status         show index and cursor state for each ext4 and ZFS filesystem
@@ -69,7 +80,7 @@ EXAMPLES
   ffind -0 -t f '*.orig' | xargs -0 rm     delete leftover .orig files
   ffind . -r '*.log' --mtime +30d          old logs below the current dir
   ffind /etc                               list /etc (instant, from the index)
-  ffind -A -a 'invoice*2025'               include XFS/btrfs mounts (walked)
+  ffind -I -a 'invoice*2025'               only the instant indexes, no walking
   vim "$(ffind -x -n1 Cargo.toml)"         open the first exact match
   ffind -s -t f '*.desktop' | fzf          pick one interactively
 
@@ -138,14 +149,14 @@ fn parse_cmp(spec: &str, units: &[(char, i64)], default: i64) -> Option<Cmp> {
     })
 }
 
-fn parse_args() -> Result<Cfg, String> {
+fn parse_args(mut args: Vec<String>) -> Result<Cfg, String> {
     let mut cfg = Cfg {
         path: None,
         pattern: None,
         recursive: false,
         icase: false,
         exact: false,
-        all_fs: false,
+        all_fs: true,
         no_index: false,
         rebuild: false,
         status: false,
@@ -158,7 +169,6 @@ fn parse_args() -> Result<Cfg, String> {
         out: OutOpts { term: b'\n', ..Default::default() },
     };
     let mut pos: Vec<String> = Vec::new();
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
     args.reverse();
     let size_units = [('c', 1), ('k', 1 << 10), ('M', 1 << 20), ('G', 1 << 30), ('T', 1 << 40)];
     let time_units = [('s', 1), ('m', 60), ('h', 3600), ('d', 86400), ('w', 604800)];
@@ -176,7 +186,7 @@ fn parse_args() -> Result<Cfg, String> {
                 std::process::exit(0);
             }
             "--version" => {
-                println!("ffind {}", env!("CARGO_PKG_VERSION"));
+                outln!("ffind {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "--recursive" => cfg.recursive = true,
@@ -187,6 +197,7 @@ fn parse_args() -> Result<Cfg, String> {
             "--sort" => cfg.out.sort = true,
             "--count" => cfg.out.count_only = true,
             "--all-fs" => cfg.all_fs = true,
+            "--indexed-only" => cfg.all_fs = false,
             "--no-index" => cfg.no_index = true,
             "--rebuild" => cfg.rebuild = true,
             "--status" => cfg.status = true,
@@ -247,6 +258,7 @@ fn parse_args() -> Result<Cfg, String> {
                         's' => cfg.out.sort = true,
                         'c' => cfg.out.count_only = true,
                         'A' => cfg.all_fs = true,
+                        'I' => cfg.all_fs = false,
                         'q' => cfg.quiet = true,
                         't' | 'n' | 'j' if last => args.push(format!("-{c}")),
                         't' | 'n' | 'j' => {
@@ -338,7 +350,7 @@ fn list_via_mount(m: &Mount, ino: impl Fn(u64) -> u32 + Sync) -> impl Fn(&[u8]) 
 
 /// ZFS is indexed only when we can read the pool's devices (root, in practice).
 fn zfs_readable() -> bool {
-    unsafe { libc::geteuid() == 0 }
+    (unsafe { libc::geteuid() } == 0) || PRELOADED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 type Cell = Arc<OnceLock<Result<Arc<Loaded>, String>>>;
@@ -351,6 +363,8 @@ struct Dbs {
     live: bool,
     nudges: HashMap<(u32, u32), Nudge>,
     deadline: Instant,
+    /// Never persist (daemon workers: the daemon's own loop does that).
+    readonly: bool,
 }
 
 fn cache_dir() -> PathBuf {
@@ -404,7 +418,7 @@ impl Dbs {
         }
         let mut src = ZfsSrc::open(&m.source, &self.cache_dir, self.rebuild)?;
         let files = DbFiles::new(&self.cache_dir, &src.db_name());
-        let lock = Dbs::lock(&files);
+        let lock = if self.readonly { None } else { Dbs::lock(&files) };
         let root_obj = src.ds.root;
         let fallback = list_via_mount(m, move |i| {
             // Same numbering as the index: the root and number 2 trade places.
@@ -471,7 +485,7 @@ impl Dbs {
             let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.cache_dir);
         }
         let files = DbFiles::new(&self.cache_dir, &fs.sb.uuid_string());
-        let lock = Dbs::lock(&files);
+        let lock = if self.readonly { None } else { Dbs::lock(&files) };
         let fallback = list_via_mount(m, |i| i as u32);
         let snap = if self.rebuild { None } else { Snapshot::open(&files, &fs.sb.uuid) };
         let open = t.elapsed();
@@ -594,7 +608,7 @@ fn plan(cfg: &Cfg, mounts: &[Mount]) -> (Vec<Src>, Vec<String>) {
                 }
             }
             for m in mounts {
-                match mounts::class(&m.fstype) {
+                match mounts::class_of(m) {
                     Class::Local | Class::Ext4 | Class::Zfs if cfg.no_index || (cfg.all_fs && !usable(m)) => {
                         srcs.push(Src::Walk { root: m.point.clone(), rec: true });
                     }
@@ -613,7 +627,7 @@ fn plan(cfg: &Cfg, mounts: &[Mount]) -> (Vec<Src>, Vec<String>) {
             });
             if cfg.recursive {
                 for n in mounts::below(mounts, p) {
-                    match mounts::class(&n.fstype) {
+                    match mounts::class_of(n) {
                         _ if usable(n) => srcs.push(Src::Index { m: n.clone(), scope: IScope::Subtree(n.point.clone()) }),
                         Class::Skip => {}
                         _ => srcs.push(Src::Walk { root: n.point.clone(), rec: true }),
@@ -687,7 +701,9 @@ fn run(src: &Src, cx: &Ctx) {
                 point: if m.point == Path::new("/") { Vec::new() } else { m.point.as_os_str().as_bytes().to_vec() },
                 root,
                 hidden: hidden_dirs(snap, m, cx.mounts),
-                check_access: cx.cfg.image.is_none() && unsafe { libc::getuid() } != 0,
+                check_access: cx.cfg.image.is_none()
+                    && unsafe { libc::getuid() } != 0
+                    && !TRUSTED.load(std::sync::atomic::Ordering::Relaxed),
             };
             let resolve = |p: &Path| -> Option<u32> {
                 let rel = p.strip_prefix(&m.point).ok()?;
@@ -743,20 +759,28 @@ fn run(src: &Src, cx: &Ctx) {
     }
 }
 
-fn status(cfg: &Cfg, mounts: &[Mount]) -> ExitCode {
+fn status(cfg: &Cfg, mounts: &[Mount]) -> u8 {
     let dir = cache_dir_for(cfg);
-    println!("database dir: {}", dir.display());
+    if cfg.image.is_none() {
+        let sock = daemon::socket_path();
+        let up = daemon::probe(&sock);
+        outln!("daemon: {}", if up { format!("serving queries on {}", sock.display()) } else { "not running (start it with: ffind --watch 2, or ./install.sh --service)".into() });
+        if unsafe { libc::geteuid() } != 0 {
+            outln!("note: not root, and no daemon answered: the indexes below can't be read from here");
+        }
+    }
+    outln!("database dir: {}", dir.display());
     let mut seen = HashSet::new();
     for m in mounts.iter().filter(|m| mounts::class(&m.fstype) == Class::Ext4) {
         if !seen.insert(m.dev) {
             continue;
         }
         let dev = mounts::device_path(m);
-        println!("\n{} ({} on {})", m.point.display(), m.fstype, dev.display());
+        outln!("\n{} ({} on {})", m.point.display(), m.fstype, dev.display());
         let fs = match ext4::Fs::open(&dev) {
             Ok(f) => f,
             Err(e) => {
-                println!("  cannot read device: {e}  (searches here fall back to walking)");
+                outln!("  cannot read device: {e}  (searches here fall back to walking)");
                 continue;
             }
         };
@@ -765,7 +789,7 @@ fn status(cfg: &Cfg, mounts: &[Mount]) -> ExitCode {
         match &j {
             Some(j) => {
                 let h = j.head(&fs).ok();
-                println!(
+                outln!(
                     "  journal: {} blocks, fast_commit={}, head now pos {} seq {}",
                     j.maxlen,
                     j.fast_commit,
@@ -773,11 +797,11 @@ fn status(cfg: &Cfg, mounts: &[Mount]) -> ExitCode {
                     h.map_or(0, |h| h.seq)
                 );
             }
-            None => println!("  journal: none (every run sweeps directory inodes)"),
+            None => outln!("  journal: none (every run sweeps directory inodes)"),
         }
         match Snapshot::open(&files, &fs.sb.uuid) {
             Some(s) => {
-                println!(
+                outln!(
                     "  database: {} ({:.1} MiB) + log ({} records, {} KiB): {} dirs, {} entries",
                     files.base.display(),
                     s.base.mapped_bytes() as f64 / 1048576.0,
@@ -798,24 +822,24 @@ fn status(cfg: &Cfg, mounts: &[Mount]) -> ExitCode {
                     },
                     _ => "none: next run sweeps".into(),
                 };
-                println!("  cursor: pos {} seq {} -> {v}", s.st.jpos, s.st.jseq);
+                outln!("  cursor: pos {} seq {} -> {v}", s.st.jpos, s.st.jseq);
             }
-            None => println!("  database: none yet (built on first search)"),
+            None => outln!("  database: none yet (built on first search)"),
         }
     }
     for m in mounts.iter().filter(|m| mounts::class(&m.fstype) == Class::Zfs) {
         if !seen.insert(m.dev) {
             continue;
         }
-        println!("\n{} (zfs dataset {})", m.point.display(), m.source);
+        outln!("\n{} (zfs dataset {})", m.point.display(), m.source);
         let src = match ZfsSrc::open(&m.source, &dir, false) {
             Ok(s) => s,
             Err(e) => {
-                println!("  {e}  (searches here fall back to walking)");
+                outln!("  {e}  (searches here fall back to walking)");
                 continue;
             }
         };
-        println!(
+        outln!(
             "  pool: {} devices, newest txg {}; dataset last changed in txg {}",
             src.pool.device_paths().len(),
             src.pool.ub.txg,
@@ -824,7 +848,7 @@ fn status(cfg: &Cfg, mounts: &[Mount]) -> ExitCode {
         let files = DbFiles::new(&dir, &src.db_name());
         match Snapshot::open(&files, &src.uuid()) {
             Some(s) => {
-                println!(
+                outln!(
                     "  database: {} ({:.1} MiB) + log ({} records, {} KiB): {} dirs, {} entries",
                     files.base.display(),
                     s.base.mapped_bytes() as f64 / 1048576.0,
@@ -834,25 +858,54 @@ fn status(cfg: &Cfg, mounts: &[Mount]) -> ExitCode {
                     s.entry_count()
                 );
                 let v = if src.ds.birth <= s.st.txg { "dataset unchanged since".to_string() } else { format!("{} txgs to scan", src.pool.ub.txg - s.st.txg) };
-                println!("  cursor: txg {} -> {v}", s.st.txg);
+                outln!("  cursor: txg {} -> {v}", s.st.txg);
             }
-            None => println!("  database: none yet (built on first search)"),
+            None => outln!("  database: none yet (built on first search)"),
         }
     }
-    ExitCode::SUCCESS
+    0
 }
 
 /// Daemon mode: keeps every indexed filesystem's database current by following its
 /// cursor (the jbd2 journal on ext4, transaction groups on ZFS) at a fixed interval.
 /// Searches then find nothing left to catch up on. It never forces a commit: it follows
 /// what the filesystems commit on their own.
-fn watch(cfg: &Cfg, every: Duration) -> ExitCode {
+fn watch(cfg: &Cfg, every: Duration) -> u8 {
     if !cfg.quiet {
         eprintln!("ffind: watching indexed filesystems every {:.2} s (Ctrl-C to stop)", every.as_secs_f64());
+    }
+    // The query socket runs in its own single-threaded process, which forks a worker
+    // per query. It dies with us, and we exit if it dies, so a supervisor restarts both.
+    let mut server = 0;
+    if unsafe { libc::geteuid() } == 0 && cfg.image.is_none() && std::env::var_os("FFIND_NO_SOCKET").is_none() {
+        let path = daemon::socket_path();
+        match daemon::listen(&path) {
+            Ok(lfd) => {
+                // SAFETY: we are single-threaded here; the child only serves.
+                server = unsafe { libc::fork() };
+                if server == 0 {
+                    daemon::die_with_parent();
+                    daemon::serve(lfd, serve_one);
+                }
+                unsafe { libc::close(lfd) };
+                if !cfg.quiet {
+                    eprintln!("ffind: serving queries on {}", path.display());
+                }
+            }
+            Err(e) => eprintln!("ffind: cannot listen on {}: {e}", path.display()),
+        }
     }
     let mut failed: HashSet<PathBuf> = HashSet::new();
     let mut first = true;
     loop {
+        if server > 0 {
+            let mut st = 0;
+            // SAFETY: plain waitpid on our own child.
+            if unsafe { libc::waitpid(server, &mut st, libc::WNOHANG) } == server {
+                eprintln!("ffind: the query server exited; stopping");
+                return 1;
+            }
+        }
         let mounts = mounts::read();
         let (srcs, _) = plan(cfg, &mounts);
         let dbs = Dbs {
@@ -863,6 +916,7 @@ fn watch(cfg: &Cfg, every: Duration) -> ExitCode {
             live: true,
             nudges: HashMap::new(),
             deadline: Instant::now(),
+            readonly: false,
         };
         std::thread::scope(|s| {
             for src in &srcs {
@@ -904,14 +958,134 @@ fn watch(cfg: &Cfg, every: Duration) -> ExitCode {
 
 fn main() -> ExitCode {
     let t0 = Instant::now();
-    let mut cfg = match parse_args() {
+    // Lossy: a non-UTF-8 argument can't match anything by name anyway, but it must not crash.
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let cfg = match parse_args(args.clone()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ffind: {e}");
             return ExitCode::from(2);
         }
     };
-    let mut mounts = mounts::read();
+    // Without root we can't read the indexes ourselves: ask the daemon, if one is running.
+    let local_only = cfg.image.is_some() || cfg.watch.is_some() || cfg.rebuild || cfg.no_index;
+    if !local_only && unsafe { libc::geteuid() } != 0 && std::env::var_os("FFIND_NO_DAEMON").is_none() {
+        if let Some(code) = daemon::client(&daemon::socket_path(), &args) {
+            return ExitCode::from(code);
+        }
+    }
+    ExitCode::from(search(cfg, t0, None))
+}
+
+/// Starts the commit nudges for the indexed sources. Forks: call before any thread exists.
+fn start_nudges(srcs: &[Src]) -> HashMap<(u32, u32), Nudge> {
+    let mut nudges = HashMap::new();
+    for s in srcs {
+        if let Src::Index { m, .. } = s {
+            if nudges.contains_key(&m.dev) {
+                continue;
+            }
+            let n = if mounts::class(&m.fstype) == Class::Zfs {
+                Nudge::start_zpool_sync(m.source.split('/').next().unwrap_or(&m.source))
+            } else if std::fs::File::open(mounts::device_path(m)).is_ok() {
+                Nudge::start(&m.point)
+            } else {
+                None
+            };
+            if let Some(n) = n {
+                nudges.insert(m.dev, n);
+            }
+        }
+    }
+    nudges
+}
+
+/// One query from the socket, in a forked worker that is still root.
+fn serve_one(req: daemon::Request) -> u8 {
+    let t0 = Instant::now();
+    // Load every index while we still may. Nothing here depends on what was asked,
+    // except whether to force a commit first.
+    let wait = match req.args.iter().position(|a| a == "--sync-wait").and_then(|i| req.args.get(i + 1)).and_then(|v| v.parse::<u64>().ok()) {
+        _ if req.args.iter().any(|a| a == "--no-sync") => None,
+        Some(0) => None,
+        Some(ms) => Some(Duration::from_millis(ms.min(30_000))),
+        None => Some(Duration::from_millis(100)),
+    };
+    let mounts = mounts::read();
+    let all = match parse_args(vec!["-q".into(), "-t".into(), "f".into()]) {
+        Ok(c) => c,
+        Err(_) => return 3,
+    };
+    // `--status` reads the devices and databases, and shows nothing private: answer as root.
+    if !req.args.is_empty() && req.args.iter().all(|a| a == "--status" || a == "-q" || a == "--quiet") {
+        return status(&all, &mounts);
+    }
+    let (srcs, _) = plan(&all, &mounts);
+    let dbs = Dbs {
+        cells: Mutex::new(HashMap::new()),
+        cache_dir: cache_dir(),
+        threads: all.threads,
+        rebuild: false,
+        live: true,
+        nudges: if wait.is_some() { start_nudges(&srcs) } else { HashMap::new() },
+        deadline: t0 + wait.unwrap_or_default(),
+        readonly: true,
+    };
+    std::thread::scope(|s| {
+        for src in &srcs {
+            if let Src::Index { m, .. } = src {
+                let dbs = &dbs;
+                s.spawn(move || {
+                    let _ = dbs.get(m);
+                });
+            }
+        }
+    });
+    PRELOADED.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Members of the trusted group see every name in the index, the way Everything's
+    // service works on Windows. Everyone else only sees what they could list themselves.
+    let group = std::env::var("FFIND_GROUP").unwrap_or_else(|_| "ffind".into());
+    let trusted = req.uid == 0 || (!group.is_empty() && req.is_member(&group));
+    TRUSTED.store(trusted, std::sync::atomic::Ordering::Relaxed);
+    // Become the caller. Everything below runs with their permissions only.
+    if let Err(e) = req.drop_privileges() {
+        eprintln!("ffind: daemon: {e}");
+        return 3;
+    }
+    if std::env::set_current_dir(&req.cwd).is_err() {
+        let _ = std::env::set_current_dir("/");
+    }
+    req.exit_when_client_leaves();
+    let mut cfg = match parse_args(req.args.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ffind: {e}");
+            return 2;
+        }
+    };
+    if cfg.image.is_some() || cfg.status || cfg.watch.is_some() || cfg.rebuild || cfg.no_index {
+        eprintln!("ffind: that option is not available through the daemon");
+        return 2;
+    }
+    cfg.threads = cfg.threads.min(all.threads);
+    search(cfg, t0, Some((mounts, dbs)))
+}
+
+/// Set in a daemon worker once the indexes are loaded: they stay usable after the
+/// worker has given up root.
+static PRELOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set in a daemon worker whose caller is in the trusted group: index results are not
+/// filtered by the caller's permissions. (The worker still runs as the caller, so
+/// `stat` details and directory walks stay limited to what they can reach.)
+static TRUSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn search(mut cfg: Cfg, t0: Instant, pre: Option<(Vec<Mount>, Dbs)>) -> u8 {
+    let (pre_mounts, pre_dbs) = match pre {
+        Some((m, d)) => (Some(m), Some(d)),
+        None => (None, None),
+    };
+    let mut mounts = pre_mounts.unwrap_or_else(mounts::read);
     if let Some((img, mp)) = &cfg.image {
         mounts = vec![Mount {
             dev: (0, 0),
@@ -925,11 +1099,11 @@ fn main() -> ExitCode {
             Ok(c) if c.is_dir() => cfg.path = Some(c),
             Ok(_) => {
                 eprintln!("ffind: {}: not a directory", p.display());
-                return ExitCode::from(2);
+                return 2;
             }
             Err(e) => {
                 eprintln!("ffind: {}: {e}", p.display());
-                return ExitCode::from(2);
+                return 2;
             }
         }
     }
@@ -940,29 +1114,11 @@ fn main() -> ExitCode {
         return watch(&cfg, every);
     }
     let (srcs, skipped) = plan(&cfg, &mounts);
+    let served = pre_dbs.is_some();
     // Nudge each indexed filesystem we can read to commit its journal. This must happen
     // before any thread is spawned (fork).
-    let mut nudges = HashMap::new();
-    if let (Some(_), None) = (cfg.sync_wait, &cfg.image) {
-        for s in &srcs {
-            if let Src::Index { m, .. } = s {
-                if nudges.contains_key(&m.dev) {
-                    continue;
-                }
-                let n = if mounts::class(&m.fstype) == Class::Zfs {
-                    Nudge::start_zpool_sync(m.source.split('/').next().unwrap_or(&m.source))
-                } else if std::fs::File::open(mounts::device_path(m)).is_ok() {
-                    Nudge::start(&m.point)
-                } else {
-                    None
-                };
-                if let Some(n) = n {
-                    nudges.insert(m.dev, n);
-                }
-            }
-        }
-    }
-    let dbs = Dbs {
+    let nudges = if cfg.sync_wait.is_some() && cfg.image.is_none() && !served { start_nudges(&srcs) } else { HashMap::new() };
+    let dbs = pre_dbs.unwrap_or_else(|| Dbs {
         cells: Mutex::new(HashMap::new()),
         cache_dir: cache_dir_for(&cfg),
         threads: cfg.threads,
@@ -972,7 +1128,8 @@ fn main() -> ExitCode {
         live: cfg.image.is_none() || std::env::var_os("FFIND_TEST_TRUST_JOURNAL").is_some(),
         nudges,
         deadline: t0 + cfg.sync_wait.unwrap_or_default(),
-    };
+        readonly: false,
+    });
     let (sink, writer) = out::start(cfg.out.clone());
     let cx = Ctx {
         cfg: &cfg,
@@ -995,7 +1152,7 @@ fn main() -> ExitCode {
     sink.close();
     let written = writer.finish();
     if cfg.out.count_only {
-        println!("{matched}");
+        outln!("{matched}");
     }
     // Results are complete: close stdout so pipelines finish while we persist.
     use std::io::Write;
@@ -1012,13 +1169,19 @@ fn main() -> ExitCode {
             );
         }
     }
+    if cfg.stats && served {
+        let unfiltered = TRUSTED.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!("[daemon] answered for uid {}: {}", unsafe { libc::getuid() }, if unfiltered { "trusted group member, unfiltered" } else { "filtered to what this user can list" });
+    }
     if cfg.stats {
         eprintln!("[total] {matched} matches, {written} lines written, {:.1} ms to last result", ms(t0.elapsed()));
     }
-    dbs.save_all(cfg.stats);
+    if !served {
+        dbs.save_all(cfg.stats);
+    }
     if matched > 0 {
-        ExitCode::SUCCESS
+        0
     } else {
-        ExitCode::from(1)
+        1
     }
 }

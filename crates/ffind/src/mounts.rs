@@ -35,11 +35,20 @@ pub fn class(fstype: &str) -> Class {
         "proc" | "sysfs" | "devtmpfs" | "devpts" | "tmpfs" | "ramfs" | "cgroup" | "cgroup2"
         | "securityfs" | "debugfs" | "tracefs" | "pstore" | "bpf" | "mqueue" | "hugetlbfs"
         | "configfs" | "fusectl" | "autofs" | "binfmt_misc" | "efivarfs" | "nsfs"
-        | "rpc_pipefs" | "selinuxfs" | "squashfs" | "overlay" | "iso9660" | "udf" | "nfs"
+        | "rpc_pipefs" | "nfsd" | "selinuxfs" | "squashfs" | "overlay" | "iso9660" | "udf" | "nfs"
         | "nfs4" | "cifs" | "smb3" | "9p" | "virtiofs" | "afs" | "ceph" => Class::Skip,
         t if t.starts_with("fuse.") && t != "fuse.fuse2fs" => Class::Skip,
         _ => Class::Local,
     }
+}
+
+/// Like [`class`], but by mount: the tmpfs mounts people keep files in (`/tmp`,
+/// `/dev/shm`) are searched like local disks; the rest are system plumbing.
+pub fn class_of(m: &Mount) -> Class {
+    if m.fstype == "tmpfs" && ["/tmp", "/dev/shm", "/var/tmp"].iter().any(|p| m.point == Path::new(p)) {
+        return Class::Local;
+    }
+    class(&m.fstype)
 }
 
 fn unescape(s: &str) -> PathBuf {

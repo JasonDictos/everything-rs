@@ -53,7 +53,7 @@ correctly (`-a 'ÜBER*'` matches `über.txt`). Quote globs so the shell doesn't 
 -r  recurse below PATH         -a  ignore case          -x  exact name
 -t  types: f d l b c p s       -l  long (type size mtime path)
 -n  limit                      -s  sort by path         -c  count only
--0  NUL-separated              -A  also walk non-indexed filesystems (xfs, btrfs, ...)
+-0  NUL-separated              -I  indexed filesystems only (don't walk the others)
 --size +1G | -10k | 4096       --mtime -15m | +30d (units s m h d w; default d)
 --no-index  --rebuild  --status  --stats  -j N threads  -q quiet
 --no-sync  --sync-wait MS     skip / bound the commit nudge
@@ -119,11 +119,15 @@ ffind -t f '*.log' --size +100M -0 | xargs -0 du -h | sort -h
 ffind -x Dockerfile | while read -r f; do grep -l 'FROM alpine' "$f"; done
 ```
 
-**Include XFS, btrfs, USB disks and other non-indexed filesystems**
+**XFS, btrfs, USB disks, /tmp and other non-indexed filesystems**
+
+A global search walks them in parallel, alongside the indexes. Network, overlay and
+pseudo filesystems are only searched when you give a path inside them.
 
 ```sh
-ffind -A -a 'invoice*2025*'         # indexed ext4 and ZFS + walk everything else
-ffind /mnt/usb -r '*.iso'           # a path on a non-indexed filesystem is walked
+ffind -a 'invoice*2025*'            # indexed ext4 and ZFS + a walk of everything else
+ffind -I -a 'invoice*2025*'         # the instant indexes only
+ffind /mnt/nfs -r '*.iso'           # a path on any filesystem is walked
 ```
 
 ## How it works
@@ -186,19 +190,38 @@ Typical numbers on a desktop with 4.8M files on two NVMe ext4 filesystems, 1.4M 
 
 ### Daemon mode
 
-`ffind --watch SECS` runs the same catch-up in a loop for every indexed filesystem. It
-polls the ext4 journal and the ZFS uberblocks, and never forces a commit. An idle poll
-costs a few small reads. Searches then find nothing left to catch up on, and a cursor
-can't fall behind a wrapped journal.
+`ffind --watch SECS`, run as root, does two things:
+
+- **Keeps the indexes current.** It runs the catch-up in a loop for every indexed
+  filesystem, polling the ext4 journal and the ZFS uberblocks. It never forces a commit,
+  and an idle poll costs a few small reads.
+- **Answers searches from any user** on the Unix socket `/run/ffind.sock`. When you run
+  `ffind` without root it sends its arguments there, and the results are written
+  straight to your terminal or pipe. If no daemon is running, `ffind` walks instead.
+
+Who sees what through the daemon:
+
+| Caller | Results |
+|---|---|
+| Member of the `ffind` group, or root | Every name in the index, like Everything's service on Windows |
+| Anyone else | Only what they could have listed themselves: every directory from the search root down must be readable to them |
+
+Each query runs in a worker process that loads the indexes as root and then switches
+to the calling user for good, before it looks at the arguments. So `stat` details
+(`-l`, `--size`, `--mtime`) and walks of non-indexed filesystems are always limited to
+what that user can reach, group member or not. Set `FFIND_GROUP` in the daemon's
+environment to use another group, or to an empty string to trust nobody.
 
 ```sh
-./install.sh --service           # installs contrib/ffind.service, polling every 2 s
+./install.sh --service           # installs contrib/ffind.service (polls every 2 s),
+                                 # creates the ffind group and adds you to it
+ffind passwd                     # no sudo needed from here on
+ffind --status                   # daemon, databases and cursors
 journalctl -u ffind              # what it did
 sudo ffind --watch 1 --stats     # or run it in a terminal and watch the changes
 ```
 
-The daemon is optional. It doesn't serve queries: searches still read the database
-themselves, so they need the same permissions as before.
+The daemon is optional: as root, `ffind` reads the indexes itself.
 
 ### Permissions
 
