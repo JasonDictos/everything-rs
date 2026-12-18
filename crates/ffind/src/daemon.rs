@@ -3,8 +3,8 @@
 //! The index holds every file name on the machine, so only root may read it. To let
 //! ordinary users search it, the root daemon listens on a Unix socket. A client sends
 //! its arguments, working directory, and its own stdout and stderr (as file descriptors).
-//! For each connection the daemon forks a worker, which loads the indexes as root and
-//! then becomes the calling user for good: uid, gid and groups, with no way back. Only
+//! For each connection the daemon forks a worker, which inherits the loaded indexes
+//! and then becomes the calling user for good: uid, gid and groups, with no way back. Only
 //! after that does it look at the arguments and search, so permission checks, `stat`
 //! calls and directory walks all happen as that user, and results go straight to the
 //! user's terminal or pipe.
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_SOCKET: &str = "/run/ffind.sock";
 const MAGIC: &[u8] = b"FFIND1\0";
 const MAX_MSG: usize = 128 << 10;
-const MAX_WORKERS: usize = 64;
+pub const MAX_WORKERS: usize = 64;
 const SO_PEERGROUPS: libc::c_int = 59;
 
 pub fn socket_path() -> PathBuf {
@@ -76,44 +76,22 @@ pub fn listen(path: &Path) -> io::Result<RawFd> {
     Ok(fd)
 }
 
-/// Accepts connections forever, one forked worker per query. The calling process must
-/// be single-threaded.
-pub fn serve(lfd: RawFd, handler: fn(Request) -> u8) -> ! {
-    let mut live = 0usize;
-    loop {
-        // SAFETY: plain syscalls; the child only runs our own code and then _exits.
-        unsafe {
-            let mut st = 0;
-            while live > 0 && libc::waitpid(-1, &mut st, libc::WNOHANG) > 0 {
-                live -= 1;
-            }
-            let mut pfd = libc::pollfd { fd: lfd, events: libc::POLLIN, revents: 0 };
-            if libc::poll(&mut pfd, 1, if live > 0 { 500 } else { -1 }) <= 0 {
-                continue;
-            }
-            let c = libc::accept4(lfd, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC);
-            if c < 0 {
-                continue;
-            }
-            if live >= MAX_WORKERS {
-                libc::close(c);
-                continue;
-            }
-            match libc::fork() {
-                0 => {
-                    libc::close(lfd);
-                    let code = worker(c, handler);
-                    libc::_exit(code as i32);
-                }
-                pid if pid > 0 => live += 1,
-                _ => {}
-            }
-            libc::close(c);
+/// Waits up to `timeout` for a client. Returns its connection.
+pub fn accept(lfd: RawFd, timeout: std::time::Duration) -> Option<RawFd> {
+    let mut pfd = libc::pollfd { fd: lfd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: plain syscalls on our own listening socket.
+    unsafe {
+        if libc::poll(&mut pfd, 1, timeout.as_millis().min(i32::MAX as u128) as i32) <= 0 {
+            return None;
         }
+        let c = libc::accept4(lfd, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC);
+        (c >= 0).then_some(c)
     }
 }
 
-fn worker(c: RawFd, handler: fn(Request) -> u8) -> u8 {
+/// Reads one query from a connection and runs `handler` on it, in this process, with
+/// stdout and stderr redirected to the caller's. Returns the exit code it sent back.
+pub fn handle(c: RawFd, handler: impl FnOnce(Request) -> u8) -> u8 {
     // SAFETY: syscalls on our own descriptors, with buffers sized for them.
     unsafe {
         let tv = libc::timeval { tv_sec: 2, tv_usec: 0 };
@@ -302,13 +280,6 @@ pub fn client(path: &Path, args: &[String]) -> Option<u8> {
         Some(code)
     }
 }
-
-/// Makes this process die when its parent does.
-pub fn die_with_parent() {
-    // SAFETY: plain prctl.
-    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) };
-}
-
 
 /// True if something is accepting connections on the socket.
 pub fn probe(path: &Path) -> bool {

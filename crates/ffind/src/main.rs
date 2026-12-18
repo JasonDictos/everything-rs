@@ -322,24 +322,51 @@ fn parse_args(mut args: Vec<String>) -> Result<Cfg, String> {
 }
 // ---- databases ---------------------------------------------------------------------
 
+/// The filesystem behind a database, kept open so the daemon can catch up again and again.
+enum Source {
+    Ext4(ext4::Fs),
+    Zfs(Box<ZfsSrc>),
+    Btrfs(BtrfsSrc),
+}
+
+impl Source {
+    /// ZFS: the root directory's object number (it trades places with 2 in the index).
+    fn root_obj(&self) -> Option<u64> {
+        match self {
+            Source::Zfs(s) => Some(s.ds.root),
+            _ => None,
+        }
+    }
+}
+
 struct Loaded {
     snap: Snapshot,
     files: DbFiles,
     report: Report,
     open: Duration,
     nudge: Option<Option<Duration>>,
-    /// What to persist: a whole new base, or one log record.
+    /// What to persist: a whole new base, or log records.
     persist: Persist,
     lock: Option<std::fs::File>,
     /// btrfs: the index directory mounted at the mount point (the index covers the whole
     /// subvolume, and mountinfo's root there is a path in the top-level volume).
     view_root: Option<u32>,
+    src: Source,
 }
 
 enum Persist {
     Nothing,
     Base,
-    Append(Vec<u8>),
+    Append(Vec<Vec<u8>>),
+}
+
+/// What [`Dbs::persist`] did.
+enum Saved {
+    Nothing,
+    /// Log records appended: bytes and count.
+    Appended(u64, usize),
+    /// The base file was replaced (and its log started afresh).
+    Base,
 }
 
 /// Lists a directory through the mount (getdents), for directories the raw readers
@@ -430,205 +457,208 @@ impl Dbs {
         std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&files.lock).ok().filter(|f| f.try_lock().is_ok())
     }
 
-    /// ZFS: open the pool's devices, then follow transaction groups from the saved txg.
-    fn load_zfs(&self, m: &Mount) -> Result<Loaded, String> {
-        let t = Instant::now();
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.cache_dir);
-        }
-        let mut src = ZfsSrc::open(&m.source, &self.cache_dir, self.rebuild)?;
-        let files = DbFiles::new(&self.cache_dir, &src.db_name());
-        let lock = if self.readonly { None } else { Dbs::lock(&files) };
-        let root_obj = src.ds.root;
-        let fallback = list_via_mount(m, move |i| {
-            // Same numbering as the index: the root and number 2 trade places.
-            (if i == root_obj { index::ROOT_INO as u64 } else if i == index::ROOT_INO as u64 { root_obj } else { i }) as u32
-        });
-        let snap = if self.rebuild { None } else { Snapshot::open(&files, &src.uuid()) };
-        let open = t.elapsed();
-        // The nudge forces a txg out; pick up the uberblock it wrote.
-        let nudge = self.nudges.get(&m.dev).map(|n| n.wait(self.deadline));
-        src.refresh()?;
-        let mut caught = None;
-        let mut why = "full build (no database yet)".to_string();
-        if let Some(snap) = &snap {
-            for attempt in 0..40 {
-                match snap.catch_up_zfs(&src, self.threads, &fallback) {
-                    Ok(r) => {
-                        caught = Some(r);
-                        break;
-                    }
-                    Err(Stop::Rebuild(e)) => {
-                        why = format!("full build ({e})");
-                        break;
-                    }
-                    // Blocks were rewritten under us: a newer uberblock is out or due.
-                    Err(Stop::Stale) => {
-                        why = "full build (the pool kept changing under the catch-up)".into();
-                        if attempt > 0 {
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                        src.refresh()?;
-                    }
-                }
+    /// Opens the filesystem behind a mount: the ext4 device, the ZFS pool's disks, or
+    /// the btrfs subvolume. Returns it with its database name, id and (btrfs) view root.
+    fn open_source(&self, m: &Mount) -> Result<(Source, String, [u8; 16], Option<u32>), String> {
+        match mounts::class(&m.fstype) {
+            Class::Zfs => {
+                let s = ZfsSrc::open(&m.source, &self.cache_dir, self.rebuild)?;
+                let (name, uuid) = (s.db_name(), s.uuid());
+                Ok((Source::Zfs(Box::new(s)), name, uuid, None))
             }
-        }
-        match (snap, caught) {
-            (Some(mut snap), Some((report, delta))) => {
-                let persist = match delta {
-                    Some(d) => {
-                        let bytes = snap.encode_delta(&d);
-                        snap.apply(d);
-                        Persist::Append(bytes)
-                    }
-                    None => Persist::Nothing,
-                };
-                Ok(Loaded { snap, files, report, open, nudge, persist, lock, view_root: None })
+            Class::Btrfs => {
+                let s = BtrfsSrc::open(&m.point)?;
+                let view_root = s.sv.opened_ino().ok().and_then(bindex::index_ino);
+                let (name, uuid) = (s.db_name(), s.uuid());
+                Ok((Source::Btrfs(s), name, uuid, view_root))
             }
             _ => {
-                let (snap, mut report) = Snapshot::build_zfs(&mut src, self.threads, &fallback)?;
-                report.mode = why;
-                Ok(Loaded { snap, files, report, open, nudge, persist: Persist::Base, lock, view_root: None })
+                let dev = mounts::device_path(m);
+                let fs = ext4::Fs::open(&dev).map_err(|e| format!("cannot read {}: {e}", dev.display()))?;
+                let (name, uuid) = (fs.sb.uuid_string(), fs.sb.uuid);
+                Ok((Source::Ext4(fs), name, uuid, None))
             }
         }
     }
 
-    /// btrfs: read the live tree through the kernel, following transaction ids.
-    fn load_btrfs(&self, m: &Mount) -> Result<Loaded, String> {
-        let t = Instant::now();
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.cache_dir);
+    /// Lists a directory through the mount, in the index's inode numbering.
+    fn fallback(m: &Mount, root_obj: Option<u64>) -> impl Fn(&[u8]) -> Option<Vec<Kid>> + Sync {
+        list_via_mount(m, move |i| match root_obj {
+            // ZFS: the root and number 2 trade places.
+            Some(r) if i == r => index::ROOT_INO,
+            Some(r) if i == index::ROOT_INO as u64 => r as u32,
+            _ => i as u32,
+        })
+    }
+
+    /// Full scan of the filesystem.
+    fn build(&self, m: &Mount, src: &mut Source) -> Result<(Snapshot, Report), String> {
+        let fb = Dbs::fallback(m, src.root_obj());
+        match src {
+            Source::Ext4(fs) => Snapshot::build(fs, self.threads, &fb).map_err(|e| e.to_string()),
+            Source::Zfs(s) => Snapshot::build_zfs(s, self.threads, &fb),
+            Source::Btrfs(s) => Snapshot::build_btrfs(s, self.threads),
         }
-        let src = BtrfsSrc::open(&m.point)?;
-        let view_root = src.sv.opened_ino().ok().and_then(bindex::index_ino);
-        let files = DbFiles::new(&self.cache_dir, &src.db_name());
-        let lock = if self.readonly { None } else { Dbs::lock(&files) };
-        let snap = if self.rebuild { None } else { Snapshot::open(&files, &src.uuid()) };
-        let open = t.elapsed();
-        let nudge = self.nudges.get(&m.dev).map(|n| n.wait(self.deadline));
-        let mut why = "full build (no database yet)".to_string();
-        if let Some(mut snap) = snap {
-            match snap.catch_up_btrfs(&src, self.threads) {
-                Ok((report, delta)) => {
-                    let persist = match delta {
-                        Some(d) => {
-                            let bytes = snap.encode_delta(&d);
-                            snap.apply(d);
-                            Persist::Append(bytes)
+    }
+
+    /// Brings a loaded database up to the filesystem's current state by following its
+    /// cursor (the jbd2 journal, ZFS transaction groups, btrfs transaction ids), and
+    /// queues the change for [`Self::persist`]. Rebuilds if the cursor can't be followed.
+    fn catch_up(&self, m: &Mount, l: &mut Loaded) -> Result<(), String> {
+        // The filesystem must have committed everything up to "now": wait (briefly) for the nudge.
+        l.nudge = self.nudges.get(&m.dev).map(|n| n.wait(self.deadline));
+        let fb = Dbs::fallback(m, l.src.root_obj());
+        let outcome: Result<(Report, Option<index::Delta>), String> = match &mut l.src {
+            Source::Ext4(fs) => {
+                // The superblock and group descriptors are read at open: take fresh ones.
+                let dev = mounts::device_path(m);
+                *fs = ext4::Fs::open(&dev).map_err(|e| format!("cannot read {}: {e}", dev.display()))?;
+                l.snap.catch_up(fs, self.live, self.threads, &fb).map_err(|e| format!("catch-up failed: {e}"))
+            }
+            Source::Zfs(src) => {
+                // Pick up the newest uberblock (the nudge forces one out).
+                src.refresh()?;
+                let mut out = Err("the pool kept changing under the catch-up".to_string());
+                for attempt in 0..40 {
+                    match l.snap.catch_up_zfs(src, self.threads, &fb) {
+                        Ok(r) => {
+                            out = Ok(r);
+                            break;
                         }
-                        None => Persist::Nothing,
-                    };
-                    return Ok(Loaded { snap, files, report, open, nudge, persist, lock, view_root });
-                }
-                Err(e) => why = format!("full build ({e})"),
-            }
-        }
-        let (snap, mut report) = Snapshot::build_btrfs(&src, self.threads)?;
-        report.mode = why;
-        Ok(Loaded { snap, files, report, open, nudge, persist: Persist::Base, lock, view_root })
-    }
-
-    fn load(&self, m: &Mount) -> Result<Loaded, String> {
-        match mounts::class(&m.fstype) {
-            Class::Zfs => return self.load_zfs(m),
-            Class::Btrfs => return self.load_btrfs(m),
-            _ => {}
-        }
-        let t = Instant::now();
-        let dev = mounts::device_path(m);
-        let fs = ext4::Fs::open(&dev).map_err(|e| format!("cannot read {}: {e}", dev.display()))?;
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.cache_dir);
-        }
-        let files = DbFiles::new(&self.cache_dir, &fs.sb.uuid_string());
-        let lock = if self.readonly { None } else { Dbs::lock(&files) };
-        let fallback = list_via_mount(m, |i| i as u32);
-        let snap = if self.rebuild { None } else { Snapshot::open(&files, &fs.sb.uuid) };
-        let open = t.elapsed();
-        // The journal must hold everything up to "now": wait (briefly) for the nudge.
-        let nudge = self.nudges.get(&m.dev).map(|n| n.wait(self.deadline));
-        let rebuild = |why: String| -> Result<Loaded, String> {
-            let (snap, mut report) = Snapshot::build(&fs, self.threads, &fallback).map_err(|e| e.to_string())?;
-            report.mode = why;
-            Ok(Loaded { snap, files: DbFiles::new(&self.cache_dir, &fs.sb.uuid_string()), report, open, nudge, persist: Persist::Base, lock: None, view_root: None })
-        };
-        let mut loaded = match snap {
-            None => rebuild("full build (no database yet)".into())?,
-            Some(mut snap) => match snap.catch_up(&fs, self.live, self.threads, &fallback) {
-                Ok((report, delta)) => {
-                    let persist = match delta {
-                        Some(d) => {
-                            let bytes = snap.encode_delta(&d);
-                            snap.apply(d);
-                            Persist::Append(bytes)
+                        Err(Stop::Rebuild(e)) => {
+                            out = Err(e);
+                            break;
                         }
-                        None => Persist::Nothing,
-                    };
-                    Loaded { snap, files: DbFiles::new(&self.cache_dir, &fs.sb.uuid_string()), report, open, nudge, persist, lock: None, view_root: None }
-                }
-                Err(e) => rebuild(format!("full build (catch-up failed: {e})"))?,
-            },
-        };
-        loaded.files = files;
-        loaded.lock = lock;
-        Ok(loaded)
-    }
-
-    /// Persists what the loaded databases caught up on. `want` can hold a database back
-    /// (the daemon batches small changes rather than writing on every poll).
-    fn save_all(&self, stats: bool, want: &mut dyn FnMut(&(u32, u32, String), &Loaded) -> bool) {
-        let cells: Vec<((u32, u32, String), Cell)> = self.cells.lock().unwrap().iter().map(|(k, c)| (k.clone(), c.clone())).collect();
-        for (key, c) in cells {
-            let Some(Ok(l)) = c.get() else { continue };
-            if l.lock.is_none() || !want(&key, l) {
-                continue;
-            }
-            let t = Instant::now();
-            let write_base = |a: &index::Arrays, what: &str| {
-                let gen = index::new_gen();
-                let r = Base::write(&l.files.base, a, l.snap.base.uuid, gen, &l.snap.st)
-                    .and_then(|_| index::new_log(&l.files.log, gen));
-                if stats {
-                    eprintln!(
-                        "[save] {what} {} ({} dirs, {} entries) in {:.1} ms{}",
-                        l.files.base.display(),
-                        a.dirs.len(),
-                        a.ino.len(),
-                        t.elapsed().as_secs_f64() * 1e3,
-                        r.err().map(|e| format!(" FAILED: {e}")).unwrap_or_default()
-                    );
-                }
-            };
-            match &l.persist {
-                Persist::Nothing if std::env::var_os("FFIND_TEST_COMPACT").is_some() && l.snap.overlay_dirs() > 0 => {
-                    write_base(&l.snap.compact(), "compacted base")
-                }
-                Persist::Nothing => {}
-                Persist::Base => match l.snap.owned_arrays() {
-                    Some(a) => write_base(a, "new base"),
-                    None => write_base(&l.snap.compact(), "new base"),
-                },
-                Persist::Append(bytes) => {
-                    if wants_compaction(&l.snap) {
-                        write_base(&l.snap.compact(), "compacted base");
-                    } else {
-                        let r = index::append_log(&l.files.log, l.snap.base.gen, bytes);
-                        if r.is_err() {
-                            // Log missing or from another base: fold everything into a new base.
-                            write_base(&l.snap.compact(), "rewrote base");
-                        } else if stats {
-                            eprintln!(
-                                "[save] appended {} B to {} in {:.2} ms",
-                                bytes.len(),
-                                l.files.log.display(),
-                                t.elapsed().as_secs_f64() * 1e3
-                            );
+                        // Blocks were rewritten under us: a newer uberblock is out or due.
+                        Err(Stop::Stale) => {
+                            if attempt > 0 {
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                            src.refresh()?;
                         }
                     }
                 }
+                out
+            }
+            Source::Btrfs(src) => l.snap.catch_up_btrfs(src, self.threads),
+        };
+        match outcome {
+            Ok((report, delta)) => {
+                l.report = report;
+                if let Some(d) = delta {
+                    let bytes = l.snap.encode_delta(&d);
+                    l.snap.apply(d);
+                    l.persist = match std::mem::replace(&mut l.persist, Persist::Nothing) {
+                        Persist::Nothing => Persist::Append(vec![bytes]),
+                        Persist::Append(mut v) => {
+                            v.push(bytes);
+                            Persist::Append(v)
+                        }
+                        Persist::Base => Persist::Base,
+                    };
+                }
+            }
+            Err(why) => {
+                let (snap, mut report) = self.build(m, &mut l.src)?;
+                report.mode = format!("full build ({why})");
+                l.snap = snap;
+                l.report = report;
+                l.persist = Persist::Base;
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens a filesystem and its database, and catches up (or builds the database).
+    fn load(&self, m: &Mount) -> Result<Loaded, String> {
+        let t = Instant::now();
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.cache_dir);
+        }
+        let (mut src, name, uuid, view_root) = self.open_source(m)?;
+        let files = DbFiles::new(&self.cache_dir, &name);
+        let lock = if self.readonly { None } else { Dbs::lock(&files) };
+        let snap = if self.rebuild { None } else { Snapshot::open(&files, &uuid) };
+        let open = t.elapsed();
+        match snap {
+            Some(snap) => {
+                let mut l = Loaded { snap, files, report: Report::default(), open, nudge: None, persist: Persist::Nothing, lock, view_root, src };
+                self.catch_up(m, &mut l)?;
+                Ok(l)
+            }
+            None => {
+                let nudge = self.nudges.get(&m.dev).map(|n| n.wait(self.deadline));
+                if let Source::Zfs(s) = &mut src {
+                    s.refresh()?;
+                }
+                let (snap, mut report) = self.build(m, &mut src)?;
+                report.mode = "full build (no database yet)".into();
+                Ok(Loaded { snap, files, report, open, nudge, persist: Persist::Base, lock, view_root, src })
+            }
+        }
+    }
+
+    /// Writes what a database caught up on: appends to its log, or rewrites the base
+    /// when there is no usable log or the log has grown too long.
+    fn persist(&self, l: &Loaded, stats: bool) -> Saved {
+        if l.lock.is_none() {
+            return Saved::Nothing;
+        }
+        let t = Instant::now();
+        let write_base = |a: &index::Arrays, what: &str| -> Saved {
+            let gen = index::new_gen();
+            let r = Base::write(&l.files.base, a, l.snap.base.uuid, gen, &l.snap.st).and_then(|_| index::new_log(&l.files.log, gen));
+            if stats {
+                eprintln!(
+                    "[save] {what} {} ({} dirs, {} entries) in {:.1} ms{}",
+                    l.files.base.display(),
+                    a.dirs.len(),
+                    a.ino.len(),
+                    t.elapsed().as_secs_f64() * 1e3,
+                    r.as_ref().err().map(|e| format!(" FAILED: {e}")).unwrap_or_default()
+                );
+            }
+            if r.is_ok() {
+                Saved::Base
+            } else {
+                Saved::Nothing
+            }
+        };
+        match &l.persist {
+            Persist::Nothing if std::env::var_os("FFIND_TEST_COMPACT").is_some() && l.snap.overlay_dirs() > 0 => {
+                write_base(&l.snap.compact(), "compacted base")
+            }
+            Persist::Nothing => Saved::Nothing,
+            Persist::Base => match l.snap.owned_arrays() {
+                Some(a) => write_base(a, "new base"),
+                None => write_base(&l.snap.compact(), "new base"),
+            },
+            Persist::Append(records) => {
+                if wants_compaction(&l.snap) {
+                    return write_base(&l.snap.compact(), "compacted base");
+                }
+                let mut bytes = 0u64;
+                for r in records {
+                    if index::append_log(&l.files.log, l.snap.base.gen, r).is_err() {
+                        // Log missing or from another base: fold everything into a new base.
+                        return write_base(&l.snap.compact(), "rewrote base");
+                    }
+                    bytes += r.len() as u64 + 8;
+                }
+                if stats {
+                    eprintln!("[save] appended {bytes} B to {} in {:.2} ms", l.files.log.display(), t.elapsed().as_secs_f64() * 1e3);
+                }
+                Saved::Appended(bytes, records.len())
+            }
+        }
+    }
+
+    fn save_all(&self, stats: bool) {
+        let cells: Vec<Cell> = self.cells.lock().unwrap().values().cloned().collect();
+        for c in cells {
+            if let Some(Ok(l)) = c.get() {
+                self.persist(l, stats);
             }
         }
     }
@@ -988,28 +1018,23 @@ fn status(cfg: &Cfg, mounts: &[Mount]) -> u8 {
     0
 }
 
-/// Daemon mode: keeps every indexed filesystem's database current by following its
-/// cursor (the jbd2 journal on ext4, transaction groups on ZFS) at a fixed interval.
-/// Searches then find nothing left to catch up on. It never forces a commit: it follows
-/// what the filesystems commit on their own.
+/// The daemon. It keeps every indexed filesystem's database loaded, and current by
+/// following its cursor (the jbd2 journal on ext4, transaction groups on ZFS,
+/// transaction ids on btrfs) at a fixed interval, never forcing a commit itself.
+///
+/// As root it also answers searches on a Unix socket. Each query gets a forked worker,
+/// which starts with the loaded indexes already in its memory (copy-on-write): no files
+/// to reopen and no log to replay. The daemon is single-threaded whenever it forks.
 fn watch(cfg: &Cfg, every: Duration) -> u8 {
     if !cfg.quiet {
         eprintln!("ffind: watching indexed filesystems every {:.2} s (Ctrl-C to stop)", every.as_secs_f64());
     }
-    // The query socket runs in its own single-threaded process, which forks a worker
-    // per query. It dies with us, and we exit if it dies, so a supervisor restarts both.
-    let mut server = 0;
+    let mut lfd = None;
     if unsafe { libc::geteuid() } == 0 && cfg.image.is_none() && std::env::var_os("FFIND_NO_SOCKET").is_none() {
         let path = daemon::socket_path();
         match daemon::listen(&path) {
-            Ok(lfd) => {
-                // SAFETY: we are single-threaded here; the child only serves.
-                server = unsafe { libc::fork() };
-                if server == 0 {
-                    daemon::die_with_parent();
-                    daemon::serve(lfd, serve_one);
-                }
-                unsafe { libc::close(lfd) };
+            Ok(fd) => {
+                lfd = Some(fd);
                 if !cfg.quiet {
                     eprintln!("ffind: serving queries on {}", path.display());
                 }
@@ -1017,17 +1042,13 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
             Err(e) => eprintln!("ffind: cannot listen on {}: {e}", path.display()),
         }
     }
+    type Key = (u32, u32, String);
+    let mut state: HashMap<Key, (Mount, Loaded)> = HashMap::new();
     let mut failed: HashSet<PathBuf> = HashSet::new();
     let mut first = true;
+    let mut workers = 0usize;
     loop {
-        if server > 0 {
-            let mut st = 0;
-            // SAFETY: plain waitpid on our own child.
-            if unsafe { libc::waitpid(server, &mut st, libc::WNOHANG) } == server {
-                eprintln!("ffind: the query server exited; stopping");
-                return 1;
-            }
-        }
+        // 1. Catch up every indexed filesystem (and load the ones that are new).
         let mounts = mounts::read();
         let (srcs, _) = plan(cfg, &mounts);
         let dbs = Dbs {
@@ -1040,43 +1061,113 @@ fn watch(cfg: &Cfg, every: Duration) -> u8 {
             deadline: Instant::now(),
             readonly: false,
         };
-        std::thread::scope(|s| {
-            for src in &srcs {
-                let Src::Index { m, .. } = src else { continue };
-                let (dbs, failed) = (&dbs, &failed);
-                s.spawn(move || match dbs.get(m) {
-                    Ok(l) => {
-                        let r = &l.report;
-                        let changed = r.dirs_reread + r.dirs_removed > 0 || matches!(l.persist, Persist::Base);
-                        if cfg.stats && changed {
-                            eprintln!(
-                                "[{}] {}: {} dirs re-read, {} removed in {:.1} ms",
-                                m.point.display(),
-                                r.mode,
-                                r.dirs_reread,
-                                r.dirs_removed,
-                                ms(r.elapsed)
-                            );
-                        }
-                    }
-                    Err(e) if !failed.contains(&m.point) && !cfg.quiet => eprintln!("ffind: {}: {e}", m.point.display()),
-                    Err(_) => {}
-                });
-            }
-        });
+        let mut jobs: Vec<(Key, Mount, Option<Loaded>)> = Vec::new();
         for src in &srcs {
             if let Src::Index { m, .. } = src {
-                match dbs.get(m) {
-                    Ok(_) => failed.remove(&m.point),
-                    Err(_) => failed.insert(m.point.clone()),
-                };
+                let key = m.fs_id();
+                let old = state.remove(&key).map(|e| e.1);
+                jobs.push((key, m.clone(), old));
             }
         }
-        // Written on every poll that found a change: a search then skips directories
-        // the daemon has already re-read (records are small: see `Snapshot::encode_delta`).
-        dbs.save_all(false, &mut |_, _| true);
+        // Whatever is left was unmounted.
+        state.clear();
+        let done: Vec<(Key, Mount, Result<Loaded, String>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = jobs
+                .into_iter()
+                .map(|(key, m, old)| {
+                    let dbs = &dbs;
+                    s.spawn(move || {
+                        let r = match old {
+                            Some(mut l) => dbs.catch_up(&m, &mut l).map(|_| l),
+                            None => dbs.load(&m),
+                        };
+                        let r = r.map(|mut l| {
+                            match dbs.persist(&l, false) {
+                                // The file on disk is a new base: map it in place of the
+                                // old one (and of the overlay, which it has absorbed).
+                                Saved::Base => {
+                                    if let Some(snap) = Snapshot::open(&l.files, &l.snap.base.uuid) {
+                                        l.snap = snap;
+                                    }
+                                }
+                                Saved::Appended(bytes, records) => {
+                                    l.snap.log_bytes += bytes;
+                                    l.snap.log_records += records;
+                                }
+                                Saved::Nothing => {}
+                            }
+                            l.persist = Persist::Nothing;
+                            l
+                        });
+                        (key, m, r)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (key, m, r) in done {
+            match r {
+                Ok(l) => {
+                    let rep = &l.report;
+                    if cfg.stats && (rep.dirs_reread + rep.dirs_removed > 0 || rep.mode.starts_with("full build")) {
+                        eprintln!(
+                            "[{}] {}: {} dirs re-read, {} removed in {:.1} ms",
+                            m.point.display(),
+                            rep.mode,
+                            rep.dirs_reread,
+                            rep.dirs_removed,
+                            ms(rep.elapsed)
+                        );
+                    }
+                    failed.remove(&m.point);
+                    state.insert(key, (m, l));
+                }
+                Err(e) => {
+                    if failed.insert(m.point.clone()) && !cfg.quiet {
+                        eprintln!("ffind: {}: {e}", m.point.display());
+                    }
+                }
+            }
+        }
         first = false;
-        std::thread::sleep(every);
+
+        // 2. Answer queries until the next poll is due.
+        let until = Instant::now() + every;
+        loop {
+            // SAFETY: plain waitpid on our own children.
+            unsafe {
+                let mut st = 0;
+                while workers > 0 && libc::waitpid(-1, &mut st, libc::WNOHANG) > 0 {
+                    workers -= 1;
+                }
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let Some(fd) = lfd else {
+                std::thread::sleep(left);
+                break;
+            };
+            let Some(conn) = daemon::accept(fd, left) else { continue };
+            if workers >= daemon::MAX_WORKERS {
+                unsafe { libc::close(conn) };
+                continue;
+            }
+            // SAFETY: no other thread exists here. The child answers one query from its
+            // own copy of the indexes and exits without returning.
+            match unsafe { libc::fork() } {
+                0 => {
+                    unsafe { libc::close(fd) };
+                    let mine = std::mem::take(&mut state);
+                    let code = daemon::handle(conn, move |req| serve_one(req, mine));
+                    unsafe { libc::_exit(code as i32) };
+                }
+                pid if pid > 0 => workers += 1,
+                _ => {}
+            }
+            unsafe { libc::close(conn) };
+        }
     }
 }
 
@@ -1128,11 +1219,11 @@ fn start_nudges(srcs: &[Src]) -> HashMap<(u32, u32), Nudge> {
     nudges
 }
 
-/// One query from the socket, in a forked worker that is still root.
-fn serve_one(req: daemon::Request) -> u8 {
+/// One query from the socket, in a forked worker that is still root. `state` is the
+/// daemon's loaded indexes as of its last poll.
+fn serve_one(req: daemon::Request, state: HashMap<(u32, u32, String), (Mount, Loaded)>) -> u8 {
     let t0 = Instant::now();
-    // Load every index while we still may. Nothing here depends on what was asked,
-    // except whether to force a commit first.
+    // Nothing done as root depends on what was asked, except whether to force a commit.
     let wait = match req.args.iter().position(|a| a == "--sync-wait").and_then(|i| req.args.get(i + 1)).and_then(|v| v.parse::<u64>().ok()) {
         _ if req.args.iter().any(|a| a == "--no-sync") => None,
         Some(0) => None,
@@ -1148,7 +1239,9 @@ fn serve_one(req: daemon::Request) -> u8 {
     if !req.args.is_empty() && req.args.iter().all(|a| a == "--status" || a == "-q" || a == "--quiet") {
         return status(&all, &mounts);
     }
-    let (srcs, _) = plan(&all, &mounts);
+    // Top the indexes up with whatever changed since the daemon's last poll: nudge a
+    // commit, then follow each cursor from the state in memory. Nothing is written.
+    let srcs: Vec<Src> = state.values().map(|(m, _)| Src::Index { m: m.clone(), scope: IScope::All }).collect();
     let dbs = Dbs {
         cells: Mutex::new(HashMap::new()),
         cache_dir: cache_dir(),
@@ -1159,16 +1252,26 @@ fn serve_one(req: daemon::Request) -> u8 {
         deadline: t0 + wait.unwrap_or_default(),
         readonly: true,
     };
-    std::thread::scope(|s| {
-        for src in &srcs {
-            if let Src::Index { m, .. } = src {
+    let fresh: Vec<((u32, u32, String), Loaded)> = std::thread::scope(|s| {
+        let handles: Vec<_> = state
+            .into_iter()
+            .map(|(key, (m, mut l))| {
                 let dbs = &dbs;
                 s.spawn(move || {
-                    let _ = dbs.get(m);
-                });
-            }
-        }
+                    // If this fails the index is still what the daemon had: use that.
+                    let _ = dbs.catch_up(&m, &mut l);
+                    l.open = Duration::ZERO;
+                    (key, l)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    for (key, l) in fresh {
+        let cell: Cell = Arc::new(OnceLock::new());
+        let _ = cell.set(Ok(Arc::new(l)));
+        dbs.cells.lock().unwrap().insert(key, cell);
+    }
     PRELOADED.store(true, std::sync::atomic::Ordering::Relaxed);
     // This is an admin tool that indexes the whole system: by default every caller sees
     // every name, the way Everything's service works on Windows. Setting FFIND_GROUP
@@ -1308,7 +1411,7 @@ fn search(mut cfg: Cfg, t0: Instant, pre: Option<(Vec<Mount>, Dbs)>) -> u8 {
         eprintln!("[total] {matched} matches, {written} lines written, {:.1} ms to last result", ms(t0.elapsed()));
     }
     if !served {
-        dbs.save_all(cfg.stats, &mut |_, _| true);
+        dbs.save_all(cfg.stats);
     }
     if matched > 0 {
         0
